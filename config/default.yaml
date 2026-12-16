@@ -44,6 +44,6 @@ news:
   finnhub_symbols: [SPY, AAPL, MSFT, NVDA, AMZN, GOOGL, META, JPM, XOM, UNH]
   rss_feeds:
     prnewswire: https://www.prnewswire.com/rss/news-releases-list.rss
-    globenewswire: https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies
+    # globenewswire: devuelve 403 a clientes automáticos (16-12-2026); pendiente de buscar otra vía
     businesswire: https://feed.businesswire.com/rss/home/?rss=G1QFDERJXkJeGVtRWA==
-  sec_forms: ["8-K", "4", "10-K", "10-Q", "NT 10-K", "NT 10-Q", "SC 13D", "144"]
+  sec_forms: ["8-K", "4", "10-K", "10-Q", "NT 10-K", "NT 10-Q", "SCHEDULE 13D", "SCHEDULE 13G", "144"]

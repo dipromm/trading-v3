@@ -33,3 +33,10 @@ def test_run_registry_and_holdout_lock(cfg, synth):
     rs.unlock_holdout("Mario", "examen fase 3")
     with pytest.raises(RuntimeError):
         rs.unlock_holdout("Mario", "otra vez")
+
+
+def test_errors_never_keep_api_keys():
+    from trader.news.archive import _scrub
+
+    msg = "401 Client Error: Unauthorized for url: https://finnhub.io/api/v1/news?category=general&token=abc123"
+    assert "abc123" not in _scrub(msg)
