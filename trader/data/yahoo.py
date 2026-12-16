@@ -69,3 +69,27 @@ def ingest(store: MarketStore, symbols: list[str], start: str = "1993-01-01") ->
         out[s] = n
         log.info("Yahoo %s: %d filas nuevas", s, n)
     return out
+
+
+def ingest_series(store: MarketStore, names: list[str], start: str = "1990-01-01") -> dict[str, int]:
+    """Índices que no se operan (^VIX, ^VIX3M, ^IRX): se guarda el cierre como serie."""
+    import yfinance as yf
+
+    out = {}
+    for name in names:
+        try:
+            h = yf.Ticker(name).history(start=start, auto_adjust=False)
+        except Exception as e:
+            log.error("Yahoo %s: %s", name, e)
+            out[name] = -1
+            continue
+        if h.empty:
+            out[name] = 0
+            continue
+        h.index = pd.DatetimeIndex(h.index).tz_localize(None).normalize()
+        now_ny = pd.Timestamp.now(tz="America/New_York")
+        if now_ny.hour < 17:
+            h = h[h.index < now_ny.normalize().tz_localize(None)]
+        df = pd.DataFrame({"name": name, "date": h.index, "value": h["Close"].values})
+        out[name] = store.write_series(df, source="yahoo")
+    return out

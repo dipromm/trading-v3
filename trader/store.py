@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS prices (
     open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE,
     known_at TIMESTAMP, ingested_at TIMESTAMP, source VARCHAR
 );
+CREATE TABLE IF NOT EXISTS series (
+    name VARCHAR, date DATE, value DOUBLE,
+    known_at TIMESTAMP, ingested_at TIMESTAMP, source VARCHAR
+);
 CREATE TABLE IF NOT EXISTS actions (
     symbol VARCHAR, date DATE, kind VARCHAR, value DOUBLE,
     known_at TIMESTAMP, ingested_at TIMESTAMP, source VARCHAR
@@ -132,7 +136,51 @@ class MarketStore:
         self.con.unregister("incoming")
         return int(n)
 
+    def write_series(self, df: pd.DataFrame, source: str, ingested_at: pd.Timestamp | None = None) -> int:
+        """Series de mercado que no se operan (VIX, tipos, diferenciales).
+        df: columnas name, date, value y opcionalmente known_at."""
+        if df.empty:
+            return 0
+        df = df.copy()
+        df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None).dt.normalize()
+        if "known_at" not in df:
+            df["known_at"] = df["date"].map(bar_known_at)
+        df["ingested_at"] = ingested_at or pd.Timestamp.now(tz="UTC").tz_localize(None)
+        df["source"] = source
+        df = df[["name", "date", "value", "known_at", "ingested_at", "source"]].dropna(subset=["value"])
+        self.con.register("incoming", df)
+        self.con.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE new_rows AS
+            WITH latest AS (
+                SELECT * FROM series
+                QUALIFY row_number() OVER (PARTITION BY name, date ORDER BY ingested_at DESC) = 1
+            )
+            SELECT i.* FROM incoming i LEFT JOIN latest l ON i.name = l.name AND i.date = l.date
+            WHERE l.name IS NULL OR abs(i.value - l.value) > 1e-9 * greatest(abs(l.value), 1)
+            """
+        )
+        n = self.con.execute("SELECT count(*) FROM new_rows").fetchall()[0][0]
+        self.con.execute("INSERT INTO series SELECT * FROM new_rows; DROP TABLE new_rows;")
+        self.con.unregister("incoming")
+        return int(n)
+
     # ------------------------------------------------------------------ lectura
+    def load_series(self, names: list[str], start=None, end=None) -> pd.DataFrame:
+        if not names:
+            return pd.DataFrame(columns=["name", "date", "value", "known_at"])
+        df = self.con.execute(
+            f"""
+            SELECT name, date, value, known_at FROM series
+            WHERE name IN ({",".join("?" * len(names))}) AND date >= ? AND date <= ?
+            QUALIFY row_number() OVER (PARTITION BY name, date ORDER BY ingested_at DESC) = 1
+            ORDER BY name, date
+            """,
+            [*names, pd.Timestamp(start or "1900-01-01"), pd.Timestamp(end or "2262-01-01")],
+        ).df()
+        df["date"] = pd.to_datetime(df["date"])
+        return df
+
     def symbols(self) -> list[str]:
         return [r[0] for r in self.con.execute("SELECT DISTINCT symbol FROM prices ORDER BY 1").fetchall()]
 

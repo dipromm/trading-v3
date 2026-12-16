@@ -1,0 +1,177 @@
+"""Señales de la fase 2. Cada una: panel -> DataFrame (fechas x símbolos), donde un valor
+más alto significa "mejor para comprar". Solo ventanas hacia atrás.
+
+Primera tanda (solo precios, datos gratis):
+- mom_12_1: momentum de 12 meses saltando el último (Jegadeesh y Titman).
+- mom_fip: momentum "a poquitos" (Da, Gurun y Warachka): momentum + continuidad de la subida.
+- mom_risk_adj: momentum dividido por su volatilidad (versión transversal del momentum
+  escalado por volatilidad).
+- high_52w: cercanía al máximo de 52 semanas (George y Hwang).
+- rev_1m: reversión del último mes (Jegadeesh 1990).
+- seasonality: rentabilidad media del mismo mes en los años 2 a 5 anteriores (Heston y Sadka).
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from trader.research.panel import Panel
+
+M = 21  # días de mercado por mes
+
+
+def mom_12_1(p: Panel) -> pd.DataFrame:
+    return p.tri.shift(M) / p.tri.shift(12 * M) - 1.0
+
+
+def _zscore_cs(df: pd.DataFrame) -> pd.DataFrame:
+    return df.sub(df.mean(axis=1), axis=0).div(df.std(axis=1), axis=0)
+
+
+def mom_fip(p: Panel) -> pd.DataFrame:
+    """ID = signo(momentum) x (% días negativos - % días positivos) en la ventana 12-1.
+    ID bajo = subida hecha a poquitos. Señal = z(momentum) + z(-ID)."""
+    mom = mom_12_1(p)
+    pos = (p.ret > 0).astype(float).where(p.ret.notna())
+    neg = (p.ret < 0).astype(float).where(p.ret.notna())
+    win = 11 * M
+    pct_pos = pos.shift(M).rolling(win, min_periods=win // 2).mean()
+    pct_neg = neg.shift(M).rolling(win, min_periods=win // 2).mean()
+    id_ = np.sign(mom) * (pct_neg - pct_pos)
+    return _zscore_cs(mom) + _zscore_cs(-id_)
+
+
+def mom_risk_adj(p: Panel) -> pd.DataFrame:
+    vol = p.ret.shift(M).rolling(11 * M, min_periods=5 * M).std()
+    return mom_12_1(p) / vol
+
+
+def high_52w(p: Panel) -> pd.DataFrame:
+    return p.close / p.close.rolling(252, min_periods=200).max()
+
+
+def rev_1m(p: Panel) -> pd.DataFrame:
+    return -(p.tri / p.tri.shift(M) - 1.0)
+
+
+def seasonality(p: Panel) -> pd.DataFrame:
+    """Media de la rentabilidad del mes siguiente en los años 2 a 5 anteriores.
+    En la fecha t (fin de mes m) mira los meses m+1 de hace 2..5 años: es decir, la
+    rentabilidad entre t-k·252+... aproximada con desplazamientos de 252 días."""
+    fwd_month = p.tri.shift(-M) / p.tri - 1.0  # rentabilidad del mes que empieza en cada día
+    lags = [fwd_month.shift(k * 252) for k in range(2, 6)]
+    # shift(k*252) con k>=2 solo usa datos de hace más de un año: sin fuga
+    return sum(lags) / len(lags)
+
+
+REGISTRY = {
+    "mom_12_1": mom_12_1,
+    "mom_fip": mom_fip,
+    "mom_risk_adj": mom_risk_adj,
+    "high_52w": high_52w,
+    "rev_1m": rev_1m,
+    "seasonality": seasonality,
+}
+
+
+# ============================================================================ segunda tanda
+def _event_matrix(p: Panel, events: pd.DataFrame, value_col: str) -> pd.DataFrame:
+    """Coloca cada evento en el primer día de mercado en que ya era público y suma por
+    (día, símbolo). Devuelve fechas x símbolos con 0 donde no hay eventos."""
+    out = pd.DataFrame(0.0, index=p.dates, columns=p.close.columns)
+    if events.empty:
+        return out
+    ev = events[events["symbol"].isin(out.columns)].copy()
+    # día efectivo: primer día del panel cuya decisión (22:00 UTC) es posterior a known_at
+    eff_day = ev["known_at"].dt.normalize()
+    late = ev["known_at"] > eff_day + pd.Timedelta(hours=22)
+    eff_day = eff_day + pd.to_timedelta(late.astype(int), unit="D")
+    pos = p.dates.searchsorted(eff_day.values, side="left")
+    ev = ev.assign(_pos=pos)
+    ev = ev[ev["_pos"] < len(p.dates)]
+    agg = ev.groupby(["_pos", "symbol"])[value_col].sum()
+    for (i, sym), v in agg.items():
+        out.iat[i, out.columns.get_loc(sym)] += v
+    return out
+
+
+def mark_routine(trades: pd.DataFrame) -> pd.Series:
+    """Cohen, Malloy y Pomorski (2012): un directivo es "rutinario" si operó en el mismo
+    mes natural en cada uno de los 3 años anteriores. Solo usa operaciones pasadas."""
+    t = trades[["owner_cik", "trans_date"]].copy()
+    t["ym"] = t["trans_date"].dt.year * 12 + t["trans_date"].dt.month
+    have = set(zip(t["owner_cik"], t["ym"]))
+    return pd.Series([all((o, ym - 12 * k) in have for k in (1, 2, 3)) for o, ym in zip(t["owner_cik"], t["ym"])],
+                     index=trades.index)
+
+
+def insider_buys(p: Panel, window: int = 63, min_value: float = 10_000) -> pd.DataFrame:
+    """Compradores distintos en mercado abierto (no rutinarios) en los últimos 3 meses.
+    Un directivo ejecutivo (officer) cuenta 1,5."""
+    ins = p.extras.get("insiders")
+    if ins is None or ins.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    routine = mark_routine(ins)
+    buys = ins[(ins["code"] == "P") & (ins["value"] >= min_value) & ~routine].copy()
+    # un comprador por (símbolo, día de presentación)
+    buys = buys.drop_duplicates(["symbol", "owner_cik", "filing_date"])
+    buys["w"] = np.where(buys["is_officer"], 1.5, 1.0)
+    daily = _event_matrix(p, buys, "w")
+    score = daily.rolling(window, min_periods=1).sum()
+    return score.where(p.close.notna())
+
+
+def insider_net(p: Panel, window: int = 126) -> pd.DataFrame:
+    """Compras menos ventas (en dólares, escala log) en 6 meses: para la lista negra."""
+    ins = p.extras.get("insiders")
+    if ins is None or ins.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    t = ins.copy()
+    t["signed"] = np.where(t["code"] == "P", 1.0, -1.0) * t["value"].abs().fillna(0.0)
+    daily = _event_matrix(p, t, "signed")
+    net = daily.rolling(window, min_periods=1).sum()
+    return (np.sign(net) * np.log1p(net.abs())).where(p.close.notna())
+
+
+REGISTRY["insider_buys"] = insider_buys
+REGISTRY["insider_net"] = insider_net
+
+
+def compute_sue(eps: pd.DataFrame, min_hist: int = 4, hist: int = 8) -> pd.DataFrame:
+    """Sorpresa estandarizada de resultados sin analistas (paseo aleatorio estacional):
+    SUE = (EPS del trimestre - EPS del mismo trimestre del año anterior) / desviación de
+    esas diferencias en los 8 trimestres previos. Una fila por trimestre, con su known_at."""
+    rows = []
+    for sym, g in eps.sort_values("period_end").groupby("symbol"):
+        g = g.reset_index(drop=True)
+        diffs = []
+        for i, r in g.iterrows():
+            prev = g[(g["period_end"] <= r["period_end"] - pd.Timedelta(days=340)) &
+                     (g["period_end"] >= r["period_end"] - pd.Timedelta(days=390))]
+            if prev.empty:
+                continue
+            d = r["value"] - prev["value"].iloc[-1]
+            past = diffs[-hist:]
+            if len(past) >= min_hist:
+                sd = float(np.std(past, ddof=1))
+                if sd > 0:
+                    rows.append({"symbol": sym, "period_end": r["period_end"], "sue": d / sd,
+                                 "known_at": r["known_at"]})
+            diffs.append(d)
+    return pd.DataFrame(rows, columns=["symbol", "period_end", "sue", "known_at"])
+
+
+def pead(p: Panel, hold: int = 63) -> pd.DataFrame:
+    """Deriva tras la sorpresa de resultados: la última SUE publicada, válida 3 meses."""
+    sue = p.extras.get("sue")
+    if sue is None or sue.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    ev = sue.assign(sue=sue["sue"].clip(-10, 10))
+    placed = _event_matrix(p, ev.assign(one=1.0), "one")
+    vals = _event_matrix(p, ev, "sue")
+    # si en un día hay dos trimestres (raro), media
+    daily = (vals / placed).where(placed > 0)
+    return daily.ffill(limit=hold).where(p.close.notna())
+
+
+REGISTRY["pead"] = pead

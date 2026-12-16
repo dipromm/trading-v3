@@ -19,6 +19,7 @@ import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from trader.engine.costs import CostModel
@@ -46,11 +47,12 @@ class State:
     div_gross_by_year: dict[str, float] = field(default_factory=dict)
     withheld_by_year: dict[str, float] = field(default_factory=dict)
     loss_carry: list[list] = field(default_factory=list)
+    interest_by_year: dict[str, float] = field(default_factory=dict)
     wash_block: dict[str, str] = field(default_factory=dict)  # símbolo -> bloqueado hasta (fecha)
     last_close: dict[str, float] = field(default_factory=dict)
     totals: dict[str, float] = field(default_factory=lambda: {"commission": 0.0, "slippage": 0.0,
                                                                 "tax": 0.0, "traded_value": 0.0,
-                                                                "dividends_net": 0.0})
+                                                                "dividends_net": 0.0, "interest": 0.0})
 
     def shares(self, sym: str) -> float:
         return math.fsum(l.shares for l in self.lots.get(sym, []))
@@ -84,6 +86,8 @@ class Engine:
         self.min_trade = float(cfg["engine"]["min_trade_value"])
         self.withholding = float(cfg["tax"]["dividend_withholding"])
         self.wash_days = int(cfg["tax"]["wash_rule_days"])
+        self.rate_series = cfg["engine"].get("cash_rate_series")
+        self.rate_spread = float(cfg["engine"].get("cash_rate_spread", 0.0))
         self.recorder = recorder  # objeto con .equity(row) .fill(row) .decision(row); opcional
         self.equity_rows: list[dict] = []
         self.fills: list[dict] = []
@@ -108,6 +112,7 @@ class Engine:
         if st.year is not None and d.year != st.year and self.tax_enabled:
             self._settle_taxes(st.year, d)
         st.year = d.year
+        self._accrue_interest(d)
         self._execute_pending(d)
         self._credit_dividends(d)
         equity = self._mark(d)
@@ -178,6 +183,26 @@ class Engine:
         # TODO(fase 2): si hubo compras del mismo valor en los 2 meses previos a una venta
         # con pérdida, esa pérdida no computa hasta vender esas acciones.
 
+    def _accrue_interest(self, d: pd.Timestamp) -> None:
+        """Intereses de la caja desde el último día procesado, al tipo de las letras del
+        Tesoro a 3 meses conocido entonces, menos el margen del bróker."""
+        st = self.state
+        if st.last_date is None or st.cash <= 0 or not self.rate_series:
+            return
+        ser = self.m.series.get(self.rate_series)
+        if ser is None or ser.empty:
+            return
+        prev = pd.Timestamp(st.last_date)
+        known = ser[ser["known_at"] <= np.datetime64(decision_time(prev))]
+        if known.empty:
+            return
+        rate = max(float(known["value"].iloc[-1]) / 100.0 - self.rate_spread, 0.0)
+        interest = float(st.cash * rate * (d - prev).days / 365.0)
+        st.cash += interest
+        st.totals["interest"] += interest
+        y = str(d.year)
+        st.interest_by_year[y] = st.interest_by_year.get(y, 0.0) + interest
+
     def _credit_dividends(self, d: pd.Timestamp) -> None:
         st = self.state
         if d not in self.m.dividends.index:
@@ -200,7 +225,8 @@ class Engine:
         y = str(year)
         horizon = int(self.cfg["tax"]["loss_carryforward_years"])
         st.loss_carry = [c for c in st.loss_carry if year - int(c[0]) <= horizon]
-        tax, carry, detail = settle_year(st.realized_by_year.get(y, 0.0), st.div_gross_by_year.get(y, 0.0),
+        income = st.div_gross_by_year.get(y, 0.0) + st.interest_by_year.get(y, 0.0)
+        tax, carry, detail = settle_year(st.realized_by_year.get(y, 0.0), income,
                                          st.withheld_by_year.get(y, 0.0), st.loss_carry, self.cfg)
         if detail["new_loss"] > 0:
             carry.append([year, detail["new_loss"]])

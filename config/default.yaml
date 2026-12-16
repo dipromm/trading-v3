@@ -14,6 +14,8 @@ engine:
   fill: next_open           # las órdenes decididas tras el cierre de D se ejecutan en la apertura de D+1
   fractional_shares: true   # IBKR permite fracciones en acciones de EE. UU.
   min_trade_value: 50.0     # no se mandan órdenes más pequeñas (evita comisiones mínimas absurdas)
+  cash_rate_series: "^IRX"  # la caja cobra el tipo de las letras del Tesoro a 3 meses...
+  cash_rate_spread: 0.005   # ...menos 0,5 puntos (IBKR paga la referencia menos 0,5 %)
 
 costs:
   # IBKR Pro "fixed": 0,005 $/acción, mínimo 1 $, máximo 1 % del valor de la orden.
@@ -34,6 +36,11 @@ tax:
   loss_carryforward_years: 4
   dividend_withholding: 0.15   # retención en origen con W-8BEN, deducible
   wash_rule_days: 61           # regla de los dos meses: bloquea recompras tras vender con pérdida
+
+# Series que no se operan: se descargan con `data update` y las usa el Conspiranoico
+series:
+  yahoo: ["^VIX", "^VIX3M", "^IRX"]   # VIX, VIX a 3 meses (desde 2006), letras del Tesoro a 3 meses (%)
+  fred: ["BAA10Y"]                    # diferencial de crédito Moody's Baa frente al bono a 10 años (%)
 
 benchmarks:
   spy: SPY

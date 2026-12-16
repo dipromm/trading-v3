@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from trader.data.synthetic import make_prices  # noqa: E402
+from trader.data.synthetic import make_prices, make_series  # noqa: E402
 from trader.store import MarketStore  # noqa: E402
 
 
@@ -23,6 +23,7 @@ def main():
     prices, actions = make_prices(start="1999-01-01", end=a.end)
     s.write_prices(prices.drop(columns="known_at"), "synthetic")
     s.write_actions(actions.drop(columns="known_at"), "synthetic")
+    s.write_series(make_series(start="1999-01-01", end=a.end), "synthetic")
     # "adj close" de referencia: rentabilidad total exacta
     import pandas as pd
 

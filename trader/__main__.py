@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 
 import pandas as pd
@@ -47,9 +48,15 @@ def cmd_data_update(args, cfg):
     from trader.data.yahoo import ingest
     from trader.store import MarketStore
 
+    from trader.data import fred
+    from trader.data.yahoo import ingest_series
+
     syms = args.symbols or sorted({cfg["benchmarks"]["spy"], *cfg["benchmarks"]["factor_etfs"]})
     store = MarketStore.from_config(cfg)
     res = ingest(store, syms, start=args.start)
+    if not args.symbols:
+        res.update(ingest_series(store, cfg["series"]["yahoo"]))
+        res.update(fred.ingest(store, cfg["series"]["fred"]))
     store.close()
     print(json.dumps(res, indent=2))
 
@@ -59,9 +66,11 @@ def _market(cfg, symbols, start=None, end=None, mode="research"):
     from trader.market import Market
     from trader.store import MarketStore
 
+    names = list(dict.fromkeys([*strategies.REGIME_SERIES, cfg["engine"].get("cash_rate_series") or ""]))
     store = MarketStore.from_config(cfg, read_only=True)
     try:
-        return Market.from_store(store, symbols, start, end, mode=mode, holdout_start=cfg["holdout"]["start"])
+        return Market.from_store(store, symbols, start, end, mode=mode, holdout_start=cfg["holdout"]["start"],
+                                 series=[n for n in names if n])
     finally:
         store.close()
 
@@ -127,6 +136,7 @@ def cmd_validate(args, cfg):
     ref = store.con.execute("SELECT date, adj_close FROM yahoo_adj_close WHERE symbol='SPY' ORDER BY date").df()
     prices = store.load_prices(["SPY", "MTUM", "QUAL"], args.start, m.dates.max())
     actions = store.load_actions(["SPY", "MTUM", "QUAL"], args.start, m.dates.max())
+    series = store.load_series([*strategies.REGIME_SERIES, "^IRX"], args.start, m.dates.max())
     store.close()
     ref = ref.set_index(pd.to_datetime(ref["date"]))["adj_close"]
     rep = replicate(cfg, m, ref)
@@ -156,7 +166,7 @@ def cmd_validate(args, cfg):
         if p.empty:
             continue
         dates = sorted(p["date"].unique())
-        par = paper_vs_backtest(cfg, p, a, factory, start=dates[-60], n_days=20)
+        par = paper_vs_backtest(cfg, p, a, factory, start=dates[-60], n_days=20, series=series)
         ok_all &= par["ok"]
         report.append(f"- {name}: {'OK' if par['ok'] else 'DISTINTO'} ({_fmt(par).strip()})")
     report += ["", f"**Resultado: {'TODO EN VERDE' if ok_all else 'HAY FALLOS'}**", ""]
@@ -166,6 +176,204 @@ def cmd_validate(args, cfg):
     out.mkdir(exist_ok=True)
     (out / "phase0_validation.md").write_text(text, encoding="utf-8")
     sys.exit(0 if ok_all else 1)
+
+
+# ============================================================================ fase 1
+def cmd_phase1(args, cfg):
+    """Examen de la fase 1: Conspiranoico v2 sobre SPY, 2000-2022.
+
+    Pasa si, frente a comprar SPY y con costes e impuestos: caída máxima <= 60 % de la
+    de SPY, Sharpe igual o mejor, y no más de 1,5 puntos al año por debajo. Además se
+    mira si bate al listón 2 (filtro de tendencia simple)."""
+    from trader.runs import RunStore
+    from trader.validation.stats import deflated_sharpe
+
+    warm = args.warmup
+    curves, rows = {}, []
+    for name in strategies.PHASE1:
+        run_id, eq, summ = run_backtest(cfg, name, warm, args.end, note="fase1")
+        curves[name] = eq["equity"]
+    rs = RunStore.from_config(cfg)
+    n_trials = max(rs.n_trials("conspiranoico"), 1)
+    rs.close()
+    periods = [("2000-2022", args.start, args.end), ("2000-2011", args.start, "2011-12-31"),
+               ("2012-2022", "2012-01-01", args.end)]
+    for label, a, b in periods:
+        for name, c in curves.items():
+            c = c.loc[pd.Timestamp(a): pd.Timestamp(b) if b else None]
+            sm = metrics.summary(c / c.iloc[0])
+            rows.append({"periodo": label, "estrategia": name, "cagr": sm["cagr"], "vol": sm["vol"],
+                         "sharpe": sm["sharpe"], "max_drawdown": sm["max_drawdown"]})
+    df = pd.DataFrame(rows)
+    full = df[df["periodo"] == "2000-2022"].set_index("estrategia")
+    spy = full.loc["spy"]
+    exam = []
+    for name in strategies.PHASE1:
+        if name == "spy":
+            continue
+        r = full.loc[name]
+        crit = {
+            "caida_ok": r["max_drawdown"] >= 0.6 * spy["max_drawdown"],
+            "sharpe_ok": r["sharpe"] >= spy["sharpe"],
+            "rentab_ok": r["cagr"] >= spy["cagr"] - 0.015,
+        }
+        beats_trend = name != "spy_trend" and r["sharpe"] > full.loc["spy_trend", "sharpe"] and \
+            r["max_drawdown"] >= full.loc["spy_trend", "max_drawdown"] - 0.02
+        c = curves[name].loc[pd.Timestamp(args.start):]
+        dsr = deflated_sharpe(c.pct_change().dropna(), n_trials=n_trials)["dsr"] if name.startswith("c2") else float("nan")
+        exam.append({"estrategia": name, **crit, "pasa": all(crit.values()),
+                     "bate_liston_2": beats_trend if name != "spy_trend" else "-", "dsr": dsr})
+    ex = pd.DataFrame(exam)
+    text = "\n".join([
+        "# Examen de la fase 1: Conspiranoico v2 sobre SPY", "",
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. Con costes, impuestos e intereses de la caja.",
+        f"Pruebas registradas de la familia conspiranoico: {n_trials}.", "",
+        "## Resultados", "", _md(df), "",
+        "## Examen (2000-2022 frente a SPY)", "",
+        "Pasa si: caída máxima <= 60 % de la de SPY, Sharpe >= SPY y rentabilidad >= SPY - 1,5 puntos.", "",
+        _md(ex), ""])
+    print(text)
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / "phase1.md").write_text(text, encoding="utf-8")
+
+
+# ============================================================================ fase 2
+def cmd_universe(args, cfg):
+    """Descarga de Yahoo todos los tickers que han estado en el S&P 500 desde 1998 y
+    mide cuántos faltan (los que faltan son sobre todo empresas desaparecidas)."""
+    from trader.data.yahoo import ingest
+    from trader.store import MarketStore
+    from trader.universe import all_tickers, load_membership
+
+    tickers = all_tickers(since=args.since)
+    store = MarketStore.from_config(cfg)
+    have = set(store.symbols())
+    todo = tickers if args.refresh else [t for t in tickers if t not in have]
+    print(f"{len(tickers)} tickers en la lista histórica; {len(todo)} por descargar")
+    res = ingest(store, todo, start=args.since) if todo else {}
+    have = set(store.symbols())
+    store.close()
+    m = load_membership()
+    m = m[m["end_date"] >= pd.Timestamp(args.since)]
+    current = m[m["end_date"] > pd.Timestamp.now()]
+    gone = m[m["end_date"] <= pd.Timestamp.now()]
+    cov = {
+        "tickers_total": len(tickers),
+        "con_precios": sum(t in have for t in tickers),
+        "miembros_actuales_con_precios": f"{current['ticker'].isin(have).mean():.1%}",
+        "salidos_del_indice_con_precios": f"{gone['ticker'].isin(have).mean():.1%}",
+        "fallidos_ahora": sum(1 for v in res.values() if v == -1),
+    }
+    print(json.dumps(cov, indent=2, ensure_ascii=False))
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / "universe_coverage.json").write_text(json.dumps(cov, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def cmd_insiders(args, cfg):
+    from trader.data import sec_insiders
+    from trader.store import MarketStore
+
+    store = MarketStore.from_config(cfg)
+    ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
+    res = sec_insiders.ingest(store, start_year=args.start_year, user_agent=ua)
+    n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM insider_trades").fetchall()[0]
+    store.close()
+    print(json.dumps(res, indent=1))
+    print(f"Total: {n[0]} operaciones de {n[1]} símbolos")
+
+
+def cmd_earnings(args, cfg):
+    from trader.data import sec_xbrl
+    from trader.store import MarketStore
+    from trader.universe import all_tickers
+
+    store = MarketStore.from_config(cfg)
+    syms = [t for t in all_tickers(since="2008-01-01") if t in set(store.symbols())]
+    ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
+    res = sec_xbrl.ingest(store, syms, user_agent=ua)
+    n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM eps_facts").fetchall()[0]
+    store.close()
+    print(f"Empresas nuevas: {len(res)}; sin CIK: {sum(v == -2 for v in res.values())}; "
+          f"errores: {sum(v == -1 for v in res.values())}. Total: {n[0]} datos de {n[1]} empresas")
+
+
+def cmd_signals(args, cfg):
+    from trader.research import signals as S
+    from trader.research.evaluate import evaluate, signal_correlation
+    from trader.research.panel import Panel, check_signal_no_lookahead
+    from trader.runs import RunStore
+    from trader.store import MarketStore
+    from trader.universe import all_tickers
+
+    names = args.names or list(S.REGISTRY)
+    store = MarketStore.from_config(cfg, read_only=True)
+    syms = [t for t in all_tickers(since=args.load_from) if t in set(store.symbols())]
+    panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"])
+    tables = {r[0] for r in store.con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+    if "insider_trades" in tables:
+        from trader.data import sec_insiders
+
+        ins = sec_insiders.load(store)
+        panel.extras["insiders"] = ins[ins["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
+    elif any(n.startswith("insider") for n in names):
+        print("Aviso: no hay datos de Form 4; ejecuta antes `python -m trader insiders update`")
+    if "eps_facts" in tables and "pead" in names:
+        from trader.data import sec_xbrl
+        from trader.research.signals import compute_sue
+
+        sue = compute_sue(sec_xbrl.quarterly_eps(store))
+        panel.extras["sue"] = sue[sue["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
+    elif "pead" in names:
+        print("Aviso: no hay datos de resultados; ejecuta antes `python -m trader earnings update`")
+    store.close()
+    print(f"Panel: {panel.close.shape[1]} acciones, {panel.close.shape[0]} días")
+    rs = RunStore.from_config(cfg)
+    results, sigs = {}, {}
+    for name in names:
+        fn = S.REGISTRY[name]
+        leaks = check_signal_no_lookahead(fn, panel, n_dates=4)
+        sig = fn(panel)
+        sigs[name] = sig
+        r = evaluate(sig, panel, start=args.start, cost_bps=args.cost_bps, min_names=args.min_names)
+        r["leak_free"] = not leaks
+        results[name] = r
+
+        class _S:  # para el registro de pruebas
+            pass
+        shim = _S()
+        shim.name, shim.params = f"signal_{name}", (lambda: {"h": 21, "cost_bps": args.cost_bps})
+        rid = rs.new_run("signal", shim, cfg, family=f"signal_{name}", note="fase2")
+        rs.con.execute("UPDATE runs SET summary = ? WHERE run_id = ?",
+                       [json.dumps({k: v for k, v in r.items() if k != "detail"}, default=float), rid])
+        print(f"{name}: IC {r['ic_mean']:.4f} (t {r['ic_t']:.2f}), top10 neto {r['top10_excess_net_ann']:.2%}/año")
+    rs.close()
+    cols = ["ic_mean", "ic_t", "spread_ann", "years_q5_beats_q1", "spread_first_half", "spread_second_half",
+            "q5_net_2x_ann", "universe_ann", "top10_excess_net_ann", "turnover_top10_month",
+            "leak_free", "pass_ic", "pass_years", "pass_costs"]
+    table = pd.DataFrame([{"señal": n, **{c: results[n][c] for c in cols}} for n in names])
+    corr = pd.DataFrame(index=names, columns=names, dtype=float)
+    for a in names:
+        for b in names:
+            corr.loc[a, b] = 1.0 if a == b else signal_correlation(sigs[a], sigs[b], panel, min_names=args.min_names)
+    corr = corr.reset_index().rename(columns={"index": "señal"})
+    text = "\n".join([
+        "# Fase 2: examen de señales (datos gratis)", "",
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. Evaluación desde {args.start}, mensual, "
+        f"rentabilidad a 21 días, coste {args.cost_bps} pb por lado.",
+        f"Universo: miembros históricos del S&P 500 con precios en Yahoo ({panel.close.shape[1]} acciones).",
+        "", "**Aviso: Yahoo no tiene casi ninguna empresa desaparecida, así que estos números son"
+        " probablemente optimistas.**", "",
+        "## Resultados", "", _md(table), "",
+        "Pasa si: IC > 0,02 con t > 3 (pass_ic), el quintil alto gana en >= 2/3 de los años y en las"
+        " dos mitades (pass_years), sigue batiendo al universo con el doble de costes (pass_costs),"
+        " y correlación < 0,5 con las señales ya aceptadas (tabla de abajo).", "",
+        "## Correlación entre señales", "", _md(corr), ""])
+    print(text)
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / "phase2_signals.md").write_text(text, encoding="utf-8")
 
 
 # ============================================================================ paper
@@ -243,6 +451,32 @@ def main(argv=None):
     v.add_argument("--start", default="2000-01-01")
     v.add_argument("--end")
 
+    f1 = sub.add_parser("phase1")
+    f1.add_argument("--warmup", default="1998-01-01", help="inicio del backtest (calentamiento)")
+    f1.add_argument("--start", default="2000-01-01", help="inicio de la evaluación")
+    f1.add_argument("--end", default=None)
+
+    un = sub.add_parser("universe")
+    un.add_argument("action", choices=["update"])
+    un.add_argument("--since", default="1998-01-01")
+    un.add_argument("--refresh", action="store_true", help="volver a bajar también los que ya están")
+
+    ip = sub.add_parser("insiders")
+    ip.add_argument("action", choices=["update"])
+    ip.add_argument("--start-year", type=int, default=2006)  # la SEC no tiene ZIP anteriores
+
+    ea = sub.add_parser("earnings")
+    ea.add_argument("action", choices=["update"])
+
+    sg = sub.add_parser("signals")
+    sg.add_argument("action", choices=["test"])
+    sg.add_argument("names", nargs="*")
+    sg.add_argument("--load-from", default="1998-01-01")
+    sg.add_argument("--start", default="2000-01-01")
+    sg.add_argument("--end")
+    sg.add_argument("--cost-bps", type=float, default=10.0)
+    sg.add_argument("--min-names", type=int, default=50, help="mínimo de acciones por fecha")
+
     pp = sub.add_parser("paper")
     pp.add_argument("action", choices=["step"])
     pp.add_argument("strategy")
@@ -258,7 +492,9 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
-     "validate": cmd_validate, "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
+     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals,
+     "insiders": cmd_insiders, "earnings": cmd_earnings,
+     "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":
