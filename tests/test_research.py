@@ -88,7 +88,7 @@ def test_insider_event_lands_the_day_after_filing(panel):
                         "known_at": panel.dates[401] + pd.Timedelta(hours=21, minutes=30)}])
     p = Panel(panel.close, panel.volume, panel.dividends, panel.members, {"insiders": ev})
     sig = S.insider_buys(p)["S001"]
-    assert sig.loc[panel.dates[400]] == 0 and sig.loc[panel.dates[401]] == 1
+    assert np.isnan(sig.loc[panel.dates[400]]) and sig.loc[panel.dates[401]] == 1  # antes: sin datos aún
 
 
 def test_routine_insider_is_flagged():
@@ -185,3 +185,17 @@ def test_routine_flag_ignores_past_trades_published_later():
     assert not S.mark_routine(tr).iloc[3]
     tr.loc[2, "known_at"] = pd.Timestamp("2012-03-12")
     assert S.mark_routine(tr).iloc[3]
+
+
+@pytest.mark.parametrize("name", ["insider_buys", "insider_net"])
+def test_insider_signals_no_lookahead_when_data_starts_late(name, panel):
+    """Los datos de la SEC empiezan en 2006 y el panel antes: recortar antes del primer
+    evento no puede cambiar la señal (NaN en ambos casos)."""
+    df = _fake_insiders(panel, np.random.default_rng(3))
+    df = df[df["known_at"] > panel.dates[600]]
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members, {"insiders": df})
+    sig = S.REGISTRY[name](p)
+    assert sig.loc[: panel.dates[590]].isna().all().all()
+    for t in (panel.dates[400], panel.dates[700]):
+        part = S.REGISTRY[name](p.truncate(t)).loc[t]
+        assert part.isna().equals(sig.loc[t].isna())

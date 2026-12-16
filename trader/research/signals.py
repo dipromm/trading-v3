@@ -95,6 +95,17 @@ def _event_matrix(p: Panel, events: pd.DataFrame, value_col: str) -> pd.DataFram
     return out
 
 
+def _from_first_event(p: Panel, events: pd.DataFrame, sig: pd.DataFrame) -> pd.DataFrame:
+    """NaN antes de que exista ningún evento publicado: sin datos no es lo mismo que 0
+    (y así la señal no depende de si el futuro trae datos)."""
+    k = events["known_at"].dropna()
+    if k.empty:
+        return sig * np.nan
+    first = k.min()
+    decision = p.dates + pd.Timedelta(hours=22)
+    return sig.where(pd.Series(decision >= first, index=p.dates), axis=0)
+
+
 def mark_routine(trades: pd.DataFrame) -> pd.Series:
     """Cohen, Malloy y Pomorski (2012): un directivo es "rutinario" si operó en el mismo
     mes natural en cada uno de los 3 años anteriores. Solo cuenta operaciones pasadas que
@@ -130,7 +141,7 @@ def insider_buys(p: Panel, window: int = 63, min_value: float = 10_000) -> pd.Da
     daily = _event_matrix(p, buys, "w")
     # redondeo: la suma móvil arrastra restos de coma flotante que dependen de la historia
     score = daily.rolling(window, min_periods=1).sum().round(6)
-    return score.where(p.close.notna())
+    return _from_first_event(p, ins, score.where(p.close.notna()))
 
 
 def insider_net(p: Panel, window: int = 126) -> pd.DataFrame:
@@ -142,7 +153,7 @@ def insider_net(p: Panel, window: int = 126) -> pd.DataFrame:
     t["signed"] = np.where(t["code"] == "P", 1.0, -1.0) * t["value"].abs().fillna(0.0)
     daily = _event_matrix(p, t, "signed")
     net = daily.rolling(window, min_periods=1).sum().round(0)  # a dólares: ver insider_buys
-    return (np.sign(net) * np.log1p(net.abs())).where(p.close.notna())
+    return _from_first_event(p, ins, (np.sign(net) * np.log1p(net.abs())).where(p.close.notna()))
 
 
 REGISTRY["insider_buys"] = insider_buys
