@@ -247,14 +247,24 @@ def cmd_universe(args, cfg):
     from trader.store import MarketStore
     from trader.universe import all_tickers, load_membership
 
-    tickers = all_tickers(since=args.since)
     store = MarketStore.from_config(cfg)
+    if args.broad:
+        from trader.universe import broad_tickers
+
+        tickers = broad_tickers(store)
+    else:
+        tickers = all_tickers(since=args.since)
     have = set(store.symbols())
     todo = tickers if args.refresh else [t for t in tickers if t not in have]
     print(f"{len(tickers)} tickers en la lista histórica; {len(todo)} por descargar")
     res = ingest(store, todo, start=args.since) if todo else {}
     have = set(store.symbols())
     store.close()
+    if args.broad:
+        cov = {"candidatos_form4": len(tickers), "con_precios": sum(t in have for t in tickers),
+               "fallidos_ahora": sum(1 for v in res.values() if v == -1)}
+        print(json.dumps(cov, indent=2, ensure_ascii=False))
+        return
     m = load_membership()
     m = m[m["end_date"] >= pd.Timestamp(args.since)]
     current = m[m["end_date"] > pd.Timestamp.now()]
@@ -291,13 +301,20 @@ def cmd_earnings(args, cfg):
     from trader.universe import all_tickers
 
     store = MarketStore.from_config(cfg)
-    syms = [t for t in all_tickers(since="2008-01-01") if t in set(store.symbols())]
+    have = set(store.symbols())
+    if args.broad:
+        from trader.universe import broad_tickers
+
+        syms = [t for t in broad_tickers(store) if t in have]
+    else:
+        syms = [t for t in all_tickers(since="2008-01-01") if t in have]
     ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
-    res = sec_xbrl.ingest(store, syms, user_agent=ua)
-    n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM eps_facts").fetchall()[0]
+    for kind, fn, table in (("BPA", sec_xbrl.ingest, "eps_facts"), ("acciones", sec_xbrl.ingest_shares, "shares_facts")):
+        res = fn(store, syms, user_agent=ua)
+        n = store.con.execute(f"SELECT count(*), count(DISTINCT symbol) FROM {table}").fetchall()[0]
+        print(f"{kind}: empresas nuevas {len(res)}; sin CIK: {sum(v == -2 for v in res.values())}; "
+              f"errores: {sum(v == -1 for v in res.values())}. Total: {n[0]} datos de {n[1]} empresas")
     store.close()
-    print(f"Empresas nuevas: {len(res)}; sin CIK: {sum(v == -2 for v in res.values())}; "
-          f"errores: {sum(v == -1 for v in res.values())}. Total: {n[0]} datos de {n[1]} empresas")
 
 
 def cmd_signals(args, cfg):
@@ -310,8 +327,16 @@ def cmd_signals(args, cfg):
 
     names = args.names or list(S.REGISTRY)
     store = MarketStore.from_config(cfg, read_only=True)
-    syms = [t for t in all_tickers(since=args.load_from) if t in set(store.symbols())]
-    panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"])
+    if args.universe == "broad":
+        # solo los que alguna vez tuvieron un año líquido antes del periodo bloqueado (ahorra memoria;
+        # quién entra cada día lo decide después el ranking con datos hasta ese día)
+        syms = [r[0] for r in store.con.execute(
+            """SELECT symbol FROM prices WHERE date >= ? AND date < ? AND close >= 5 AND close * volume >= 1e6
+               GROUP BY symbol HAVING count(*) >= 250""",
+            [args.load_from, cfg["holdout"]["start"]]).fetchall()]
+    else:
+        syms = [t for t in all_tickers(since=args.load_from) if t in set(store.symbols())]
+    panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"], universe=args.universe)
     tables = {r[0] for r in store.con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
     if "insider_trades" in tables:
         from trader.data import sec_insiders
@@ -328,6 +353,15 @@ def cmd_signals(args, cfg):
         panel.extras["sue"] = sue[sue["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
     elif "pead" in names:
         print("Aviso: no hay datos de resultados; ejecuta antes `python -m trader earnings update`")
+    if "shares_facts" in tables and "net_issuance" in names:
+        from trader.data import sec_xbrl
+
+        sh = sec_xbrl.shares_outstanding(store)
+        panel.extras["shares"] = sh[sh["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
+        acts = store.load_actions(list(panel.close.columns), args.load_from, None)
+        panel.extras["splits"] = acts[(acts["kind"] == "split") & (acts["date"] < pd.Timestamp(cfg["holdout"]["start"]))]
+    elif "net_issuance" in names:
+        print("Aviso: no hay datos de acciones en circulación; ejecuta antes `python -m trader earnings update`")
     store.close()
     print(f"Panel: {panel.close.shape[1]} acciones, {panel.close.shape[0]} días")
     rs = RunStore.from_config(cfg)
@@ -371,7 +405,10 @@ def cmd_signals(args, cfg):
         "# Fase 2: examen de señales (datos gratis)", "",
         f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. Evaluación desde {args.start}, mensual, "
         f"rentabilidad a 21 días, coste {args.cost_bps} pb por lado.",
-        f"Universo: miembros históricos del S&P 500 con precios en Yahoo ({panel.close.shape[1]} acciones).",
+        (f"Universo: miembros históricos del S&P 500 con precios en Yahoo ({panel.close.shape[1]} acciones)."
+         if args.universe == "sp500" else
+         f"Universo amplio: puestos 501-2000 por volumen en dólares cada día (medianas y pequeñas), entre"
+         f" {panel.close.shape[1]} acciones con precios en Yahoo. El sesgo de supervivencia aquí es mayor que en el S&P 500."),
         "", "**Aviso: Yahoo no tiene casi ninguna empresa desaparecida, así que estos números son"
         " probablemente optimistas.**", "",
         "## Resultados", "", _md(table), "",
@@ -382,7 +419,8 @@ def cmd_signals(args, cfg):
     print(text)
     out = ROOT / "reports"
     out.mkdir(exist_ok=True)
-    (out / "phase2_signals.md").write_text(text, encoding="utf-8")
+    fname = "phase2_signals.md" if args.universe == "sp500" else f"phase2_signals_{args.universe}.md"
+    (out / fname).write_text(text, encoding="utf-8")
 
 
 # ============================================================================ paper
@@ -469,6 +507,8 @@ def main(argv=None):
     un.add_argument("action", choices=["update"])
     un.add_argument("--since", default="1998-01-01")
     un.add_argument("--refresh", action="store_true", help="volver a bajar también los que ya están")
+    un.add_argument("--broad", action="store_true",
+                    help="universo amplio: todos los emisores con Form 4 (hace falta `insiders update` antes)")
 
     ip = sub.add_parser("insiders")
     ip.add_argument("action", choices=["update"])
@@ -476,6 +516,7 @@ def main(argv=None):
 
     ea = sub.add_parser("earnings")
     ea.add_argument("action", choices=["update"])
+    ea.add_argument("--broad", action="store_true", help="también medianas y pequeñas (universo amplio)")
 
     sg = sub.add_parser("signals")
     sg.add_argument("action", choices=["test"])
@@ -485,6 +526,7 @@ def main(argv=None):
     sg.add_argument("--end")
     sg.add_argument("--cost-bps", type=float, default=10.0)
     sg.add_argument("--min-names", type=int, default=50, help="mínimo de acciones por fecha")
+    sg.add_argument("--universe", choices=["sp500", "broad"], default="sp500")
 
     pp = sub.add_parser("paper")
     pp.add_argument("action", choices=["step"])
