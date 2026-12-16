@@ -198,3 +198,65 @@ def pead(p: Panel, hold: int = 63) -> pd.DataFrame:
 
 
 REGISTRY["pead"] = pead
+
+
+# ============================================================================ tercera tanda
+def div_month(p: Panel) -> pd.DataFrame:
+    """Prima del mes de dividendo (Hartzmark y Solomon, 2013): las acciones que se espera
+    que paguen dividendo en el próximo mes suben más. La "espera" sale de cuándo pagaron
+    hace 3, 6, 9 y 12 meses: cuenta cuántos de esos trimestres hubo una fecha ex-dividendo
+    en la ventana equivalente al próximo mes (días t+1..t+21 desplazados hacia atrás).
+    Solo mira el pasado: el desplazamiento mínimo es 63-21 = 42 días."""
+    paid = (p.dividends.reindex_like(p.close).fillna(0.0) > 0).astype(float)
+    win = paid.rolling(M, min_periods=1).sum()  # ex-dividendos en (s-20 .. s)
+    score = sum((win.shift(L - M) > 0).astype(float) for L in (63, 126, 189, 252))
+    return score.where(p.close.notna())
+
+
+REGISTRY["div_month"] = div_month
+
+
+def compute_issuance(shares: pd.DataFrame, splits: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Emisión neta de acciones (Pontiff y Woodgate, 2008): log del cambio en acciones en
+    circulación frente al dato de hace ~1 año (300-430 días), corregido por splits.
+    Negativo = recompras. Cada fila usa solo datos y splits ya públicos cuando se presentó."""
+    if shares is None or shares.empty:
+        return pd.DataFrame(columns=["symbol", "known_at", "iss"])
+    spl = {}
+    if splits is not None and len(splits):
+        for sym, g in splits.groupby("symbol"):
+            spl[sym] = g[["date", "value", "known_at"]].to_numpy()
+    rows = []
+    for sym, g in shares.sort_values("period_end").groupby("symbol"):
+        ends, vals, kn = g["period_end"].to_numpy(), g["value"].to_numpy(), g["known_at"].to_numpy()
+        sp = spl.get(sym)
+        for i in range(len(g)):
+            lo, hi = ends[i] - np.timedelta64(430, "D"), ends[i] - np.timedelta64(300, "D")
+            ok = (ends >= lo) & (ends <= hi) & (kn <= kn[i])
+            if not ok.any():
+                continue
+            j = np.flatnonzero(ok)[-1]
+            factor = 1.0
+            if sp is not None:
+                for d, v, k in sp:
+                    if ends[j] < np.datetime64(d) <= ends[i] and np.datetime64(k) <= kn[i] and v > 0:
+                        factor *= float(v)
+            rows.append((sym, kn[i], float(np.log(vals[i] / (vals[j] * factor)))))
+    out = pd.DataFrame(rows, columns=["symbol", "known_at", "iss"])
+    out["known_at"] = pd.to_datetime(out["known_at"])
+    return out
+
+
+def net_issuance(p: Panel, hold: int = 252) -> pd.DataFrame:
+    """Más alto = más recompras (menos acciones que hace un año)."""
+    iss = compute_issuance(p.extras.get("shares"), p.extras.get("splits"))
+    if iss.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    ev = iss.assign(neg=-iss["iss"].clip(-1, 1), one=1.0)
+    placed = _event_matrix(p, ev, "one")
+    vals = _event_matrix(p, ev, "neg")
+    daily = (vals / placed).where(placed > 0)
+    return daily.ffill(limit=hold).where(p.close.notna())
+
+
+REGISTRY["net_issuance"] = net_issuance

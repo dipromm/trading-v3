@@ -212,3 +212,42 @@ def test_dollar_volume_band_excludes_the_biggest_and_uses_only_the_past():
     vol2.iloc[-1, -1] = 1e9  # el último día S9 se dispara
     early = dollar_volume_band(close.iloc[:-1], vol2.iloc[:-1], lo=2, hi=6, window=10)
     assert early.equals(dollar_volume_band(close, vol2, lo=2, hi=6, window=10).iloc[:-1])
+
+
+def test_div_month_flags_the_month_before_a_quarterly_dividend(panel):
+    divs = panel.dividends.copy()
+    ex = list(range(20, len(panel.dates), 63))
+    divs.iloc[ex, 0] = 0.5  # S000 paga cada trimestre
+    p = Panel(panel.close, panel.volume, divs, panel.members)
+    sig = S.div_month(p)
+    t = ex[6] - 5  # 5 días antes de su próximo ex-dividendo
+    assert sig.iat[t, 0] == 4 and sig.iat[t, 1] == 0
+    assert sig.iat[ex[6] + 30, 0] == 0  # justo después de pagar, no espera otro en 21 días
+
+
+def _fake_shares(panel, split_sym="S001"):
+    rows = []
+    for k, sym in enumerate(panel.close.columns[:40]):
+        n = 1e8
+        for q in range(0, 24):
+            end = panel.dates[0] + pd.Timedelta(days=91 * q)
+            n *= 0.99 if k % 2 else 1.02
+            rows.append({"symbol": sym, "period_end": end, "value": n, "filed": end + pd.Timedelta(days=35),
+                         "known_at": end + pd.Timedelta(days=36, hours=21, minutes=30)})
+    df = pd.DataFrame(rows)
+    split_day = panel.dates[700]
+    df.loc[(df["symbol"] == split_sym) & (df["period_end"] > split_day), "value"] *= 2
+    splits = pd.DataFrame([{"symbol": split_sym, "date": split_day, "kind": "split", "value": 2.0,
+                            "known_at": split_day + pd.Timedelta(hours=13)}])
+    return df, splits
+
+
+def test_net_issuance_rewards_buybacks_and_ignores_splits(panel):
+    sh, spl = _fake_shares(panel)
+    iss = S.compute_issuance(sh, spl)
+    s1 = iss[iss["symbol"] == "S001"]["iss"]  # recompra 1 % por trimestre + split 2:1
+    assert np.allclose(s1, 4 * np.log(0.99), atol=1e-9)
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members, {"shares": sh, "splits": spl})
+    sig = S.net_issuance(p).iloc[-1]
+    assert sig["S001"] > 0 > sig["S000"]
+    assert check_signal_no_lookahead(S.net_issuance, p, n_dates=6) == []

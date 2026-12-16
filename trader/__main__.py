@@ -301,13 +301,20 @@ def cmd_earnings(args, cfg):
     from trader.universe import all_tickers
 
     store = MarketStore.from_config(cfg)
-    syms = [t for t in all_tickers(since="2008-01-01") if t in set(store.symbols())]
+    have = set(store.symbols())
+    if args.broad:
+        from trader.universe import broad_tickers
+
+        syms = [t for t in broad_tickers(store) if t in have]
+    else:
+        syms = [t for t in all_tickers(since="2008-01-01") if t in have]
     ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
-    res = sec_xbrl.ingest(store, syms, user_agent=ua)
-    n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM eps_facts").fetchall()[0]
+    for kind, fn, table in (("BPA", sec_xbrl.ingest, "eps_facts"), ("acciones", sec_xbrl.ingest_shares, "shares_facts")):
+        res = fn(store, syms, user_agent=ua)
+        n = store.con.execute(f"SELECT count(*), count(DISTINCT symbol) FROM {table}").fetchall()[0]
+        print(f"{kind}: empresas nuevas {len(res)}; sin CIK: {sum(v == -2 for v in res.values())}; "
+              f"errores: {sum(v == -1 for v in res.values())}. Total: {n[0]} datos de {n[1]} empresas")
     store.close()
-    print(f"Empresas nuevas: {len(res)}; sin CIK: {sum(v == -2 for v in res.values())}; "
-          f"errores: {sum(v == -1 for v in res.values())}. Total: {n[0]} datos de {n[1]} empresas")
 
 
 def cmd_signals(args, cfg):
@@ -346,6 +353,15 @@ def cmd_signals(args, cfg):
         panel.extras["sue"] = sue[sue["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
     elif "pead" in names:
         print("Aviso: no hay datos de resultados; ejecuta antes `python -m trader earnings update`")
+    if "shares_facts" in tables and "net_issuance" in names:
+        from trader.data import sec_xbrl
+
+        sh = sec_xbrl.shares_outstanding(store)
+        panel.extras["shares"] = sh[sh["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
+        acts = store.load_actions(list(panel.close.columns), args.load_from, None)
+        panel.extras["splits"] = acts[(acts["kind"] == "split") & (acts["date"] < pd.Timestamp(cfg["holdout"]["start"]))]
+    elif "net_issuance" in names:
+        print("Aviso: no hay datos de acciones en circulación; ejecuta antes `python -m trader earnings update`")
     store.close()
     print(f"Panel: {panel.close.shape[1]} acciones, {panel.close.shape[0]} días")
     rs = RunStore.from_config(cfg)
@@ -500,6 +516,7 @@ def main(argv=None):
 
     ea = sub.add_parser("earnings")
     ea.add_argument("action", choices=["update"])
+    ea.add_argument("--broad", action="store_true", help="también medianas y pequeñas (universo amplio)")
 
     sg = sub.add_parser("signals")
     sg.add_argument("action", choices=["test"])
