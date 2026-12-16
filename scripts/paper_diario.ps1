@@ -7,7 +7,11 @@ Set-Location (Split-Path $PSScriptRoot -Parent)
 $log = "data\paper_diario.log"
 function Run($argsList) {
     "$(Get-Date -Format s) python -m trader $argsList" | Out-File -Append $log
+    # PowerShell 5.1 convierte en error cualquier línea de stderr (los logs de python):
+    # aquí manda el código de salida
+    $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
     & python -m trader @argsList *>&1 | Out-File -Append $log
+    $ErrorActionPreference = $prev
     if ($LASTEXITCODE -ne 0) { throw "Fallo: python -m trader $argsList" }
 }
 Run @("data", "update")
