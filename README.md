@@ -40,6 +40,8 @@ python -m trader data update            # SPY, MTUM, QUAL, VIX, VIX3M, letras (Y
 python -m trader validate               # exámenes de la fase 0 -> reports/phase0_validation.md
 python -m trader benchmarks             # listones 1 a 3, 2000-2022 -> reports/benchmarks.md
 python -m trader phase1                 # examen del Conspiranoico v2 -> reports/phase1.md
+python -m trader universe update        # precios de todos los que han estado en el S&P 500 desde 1998
+python -m trader signals test           # examen de señales de la fase 2 -> reports/phase2_signals.md
 python -m trader paper step spy_trend --start 2026-12-17   # primer día de paper
 python -m trader paper step spy_trend   # cada día después del cierre: procesa lo nuevo
 python -m trader news collect --every 10   # archivo de noticias, en bucle cada 10 minutos
