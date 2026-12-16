@@ -36,3 +36,21 @@ def make_prices(symbols=("SPY", "MTUM", "QUAL"), start="2015-01-01", end="2016-1
     else:
         actions["known_at"] = pd.Series(dtype="datetime64[ns]")
     return prices, actions
+
+
+def make_series(start="2015-01-01", end="2016-12-31", seed=1):
+    """VIX, VIX3M, letras del Tesoro y diferencial de crédito inventados."""
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range(start, end)
+    n = len(dates)
+    vix = np.clip(18 + np.cumsum(rng.normal(0, 0.8, n)) * 0.3, 9, 80)
+    vix3m = vix + rng.normal(1.0, 1.5, n)
+    irx = np.clip(2 + np.cumsum(rng.normal(0, 0.02, n)), 0, 8)
+    baa = np.clip(2.5 + np.cumsum(rng.normal(0, 0.02, n)), 1, 7)
+    rows = []
+    for name, vals, lag in (("^VIX", vix, 0), ("^VIX3M", vix3m, 0), ("^IRX", irx, 0), ("BAA10Y", baa, 1)):
+        for d, v in zip(dates, vals):
+            known = (d + pd.offsets.BDay(lag)) if lag else d
+            rows.append({"name": name, "date": d, "value": float(v),
+                         "known_at": bar_known_at(known)})
+    return pd.DataFrame(rows)

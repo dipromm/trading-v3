@@ -25,6 +25,13 @@ def _corrupt_after(m: Market, t: pd.Timestamp, rng: np.random.Generator) -> Mark
     d = m.dividends.copy()
     d.loc[future] = rng.uniform(0, 5, size=d.loc[future].shape)
     c.dividends = d
+    cutoff = np.datetime64(decision_time(t))
+    c.series = {}
+    for name, df in m.series.items():
+        df = df.copy()
+        fut = df["known_at"].to_numpy() > cutoff
+        df.loc[fut, "value"] = df.loc[fut, "value"].to_numpy() * rng.lognormal(0, 0.5, size=int(fut.sum()))
+        c.series[name] = df
     return c
 
 

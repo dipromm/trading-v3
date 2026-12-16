@@ -27,7 +27,7 @@ def nyse_calendar(start, end) -> pd.DatetimeIndex:
 
 class Market:
     def __init__(self, prices: pd.DataFrame, actions: pd.DataFrame | None = None,
-                 calendar: pd.DatetimeIndex | None = None):
+                 calendar: pd.DatetimeIndex | None = None, series: pd.DataFrame | None = None):
         """prices: formato largo (symbol, date, open, high, low, close, volume, known_at)."""
         prices = prices.sort_values(["date", "symbol"])
         self.symbols = sorted(prices["symbol"].unique())
@@ -52,12 +52,21 @@ class Market:
         cal = calendar if calendar is not None else nyse_calendar(self.dates.min(), self.dates.max() + pd.Timedelta(days=14))
         self.calendar = pd.DatetimeIndex(sorted(set(cal) | set(self.dates)))
         self._known_ns = self.known_at.to_numpy(dtype="datetime64[ns]")
+        # series que no se operan: {nombre: DataFrame(date, value, known_at)}
+        self.series: dict[str, pd.DataFrame] = {}
+        if series is not None and len(series):
+            for name, g in series.groupby("name"):
+                g = g.sort_values("date")
+                self.series[name] = pd.DataFrame({"value": g["value"].to_numpy(),
+                                                  "known_at": pd.to_datetime(g["known_at"]).to_numpy()},
+                                                 index=pd.DatetimeIndex(g["date"]))
 
     # ------------------------------------------------------------------ construcción
     @classmethod
     def from_store(cls, store: MarketStore, symbols: list[str], start=None, end=None,
                    mode: str = "research", holdout_start: str | None = None,
-                   recorded_as_of: pd.Timestamp | None = None) -> "Market":
+                   recorded_as_of: pd.Timestamp | None = None,
+                   series: list[str] | None = None) -> "Market":
         """mode='research' no deja cargar nada desde el inicio del periodo bloqueado."""
         if mode == "research" and holdout_start is not None:
             hs = pd.Timestamp(holdout_start)
@@ -69,7 +78,8 @@ class Market:
         if mode == "research" and holdout_start is not None and prices["date"].max() >= pd.Timestamp(holdout_start):
             raise HoldoutError("Se han cargado datos del periodo bloqueado en modo investigación")
         actions = store.load_actions(symbols, start, end)
-        return cls(prices, actions)
+        ser = store.load_series(series or [], start, end)
+        return cls(prices, actions, series=ser)
 
     # ------------------------------------------------------------------ uso del motor
     def view(self, as_of: pd.Timestamp) -> "DataView":
@@ -114,13 +124,25 @@ class DataView:
             frame = frame.iloc[-lookback:]
         return frame
 
+    def series(self, name: str) -> pd.Series:
+        """Serie no operable (VIX, tipos...) con solo los valores ya publicados en as_of."""
+        df = self._m.series.get(name)
+        if df is None:
+            return pd.Series(dtype=float, name=name)
+        ka = df["known_at"].to_numpy()
+        if len(ka) and (ka[1:] >= ka[:-1]).all():  # caso normal: publicado en orden
+            n = int(ka.searchsorted(np.datetime64(self.as_of), side="right"))
+            return df["value"].iloc[:n].rename(name)
+        return df.loc[ka <= np.datetime64(self.as_of), "value"].rename(name)
+
     def dividends(self, symbols: list[str] | None = None) -> pd.DataFrame:
         d = self._m.dividends.iloc[: self._n]
         return d[symbols] if symbols is not None else d
 
-    def total_return_index(self, symbols: list[str] | None = None) -> pd.DataFrame:
-        """Índice de rentabilidad total (dividendos reinvertidos el día ex) hasta as_of."""
-        close = self.history("close", symbols)
+    def total_return_index(self, symbols: list[str] | None = None, lookback: int | None = None) -> pd.DataFrame:
+        """Índice de rentabilidad total (dividendos reinvertidos el día ex) hasta as_of.
+        Con `lookback`, solo los últimos N días (base 1 al principio de la ventana)."""
+        close = self.history("close", symbols, lookback=lookback + 1 if lookback else None)
         div = self.dividends(symbols).reindex_like(close).fillna(0.0)
         prev = close.shift(1)
         r = (close + div) / prev - 1.0

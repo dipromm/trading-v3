@@ -17,8 +17,8 @@ from trader.market import Market
 
 
 def paper_vs_backtest(cfg: dict, prices: pd.DataFrame, actions: pd.DataFrame, strategy_factory,
-                      start, n_days: int = 20, **engine_kw) -> dict:
-    full = Market(prices, actions)
+                      start, n_days: int = 20, series: pd.DataFrame | None = None, **engine_kw) -> dict:
+    full = Market(prices, actions, series=series)
     start = pd.Timestamp(start)
     days = full.dates[full.dates >= start][:n_days]
     if len(days) < n_days:
@@ -38,7 +38,8 @@ def paper_vs_backtest(cfg: dict, prices: pd.DataFrame, actions: pd.DataFrame, st
         for d in days:
             known = prices[prices["date"] <= d]
             known_actions = actions[actions["date"] <= d] if len(actions) else actions
-            m = Market(known, known_actions, calendar=full.calendar)
+            known_series = series[series["date"] <= d] if series is not None and len(series) else None
+            m = Market(known, known_actions, calendar=full.calendar, series=known_series)
             eng = Engine(cfg, m, strategy_factory(), state=State.from_json(state_path.read_text()), **engine_kw)
             eng.step(d)
             eng.save_state(state_path)

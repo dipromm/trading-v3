@@ -47,9 +47,15 @@ def cmd_data_update(args, cfg):
     from trader.data.yahoo import ingest
     from trader.store import MarketStore
 
+    from trader.data import fred
+    from trader.data.yahoo import ingest_series
+
     syms = args.symbols or sorted({cfg["benchmarks"]["spy"], *cfg["benchmarks"]["factor_etfs"]})
     store = MarketStore.from_config(cfg)
     res = ingest(store, syms, start=args.start)
+    if not args.symbols:
+        res.update(ingest_series(store, cfg["series"]["yahoo"]))
+        res.update(fred.ingest(store, cfg["series"]["fred"]))
     store.close()
     print(json.dumps(res, indent=2))
 
@@ -59,9 +65,11 @@ def _market(cfg, symbols, start=None, end=None, mode="research"):
     from trader.market import Market
     from trader.store import MarketStore
 
+    names = list(dict.fromkeys([*strategies.REGIME_SERIES, cfg["engine"].get("cash_rate_series") or ""]))
     store = MarketStore.from_config(cfg, read_only=True)
     try:
-        return Market.from_store(store, symbols, start, end, mode=mode, holdout_start=cfg["holdout"]["start"])
+        return Market.from_store(store, symbols, start, end, mode=mode, holdout_start=cfg["holdout"]["start"],
+                                 series=[n for n in names if n])
     finally:
         store.close()
 
@@ -127,6 +135,7 @@ def cmd_validate(args, cfg):
     ref = store.con.execute("SELECT date, adj_close FROM yahoo_adj_close WHERE symbol='SPY' ORDER BY date").df()
     prices = store.load_prices(["SPY", "MTUM", "QUAL"], args.start, m.dates.max())
     actions = store.load_actions(["SPY", "MTUM", "QUAL"], args.start, m.dates.max())
+    series = store.load_series([*strategies.REGIME_SERIES, "^IRX"], args.start, m.dates.max())
     store.close()
     ref = ref.set_index(pd.to_datetime(ref["date"]))["adj_close"]
     rep = replicate(cfg, m, ref)
@@ -156,7 +165,7 @@ def cmd_validate(args, cfg):
         if p.empty:
             continue
         dates = sorted(p["date"].unique())
-        par = paper_vs_backtest(cfg, p, a, factory, start=dates[-60], n_days=20)
+        par = paper_vs_backtest(cfg, p, a, factory, start=dates[-60], n_days=20, series=series)
         ok_all &= par["ok"]
         report.append(f"- {name}: {'OK' if par['ok'] else 'DISTINTO'} ({_fmt(par).strip()})")
     report += ["", f"**Resultado: {'TODO EN VERDE' if ok_all else 'HAY FALLOS'}**", ""]
@@ -166,6 +175,66 @@ def cmd_validate(args, cfg):
     out.mkdir(exist_ok=True)
     (out / "phase0_validation.md").write_text(text, encoding="utf-8")
     sys.exit(0 if ok_all else 1)
+
+
+# ============================================================================ fase 1
+def cmd_phase1(args, cfg):
+    """Examen de la fase 1: Conspiranoico v2 sobre SPY, 2000-2022.
+
+    Pasa si, frente a comprar SPY y con costes e impuestos: caída máxima <= 60 % de la
+    de SPY, Sharpe igual o mejor, y no más de 1,5 puntos al año por debajo. Además se
+    mira si bate al listón 2 (filtro de tendencia simple)."""
+    from trader.runs import RunStore
+    from trader.validation.stats import deflated_sharpe
+
+    warm = args.warmup
+    curves, rows = {}, []
+    for name in strategies.PHASE1:
+        run_id, eq, summ = run_backtest(cfg, name, warm, args.end, note="fase1")
+        curves[name] = eq["equity"]
+    rs = RunStore.from_config(cfg)
+    n_trials = max(rs.n_trials("conspiranoico"), 1)
+    rs.close()
+    periods = [("2000-2022", args.start, args.end), ("2000-2011", args.start, "2011-12-31"),
+               ("2012-2022", "2012-01-01", args.end)]
+    for label, a, b in periods:
+        for name, c in curves.items():
+            c = c.loc[pd.Timestamp(a): pd.Timestamp(b) if b else None]
+            sm = metrics.summary(c / c.iloc[0])
+            rows.append({"periodo": label, "estrategia": name, "cagr": sm["cagr"], "vol": sm["vol"],
+                         "sharpe": sm["sharpe"], "max_drawdown": sm["max_drawdown"]})
+    df = pd.DataFrame(rows)
+    full = df[df["periodo"] == "2000-2022"].set_index("estrategia")
+    spy = full.loc["spy"]
+    exam = []
+    for name in strategies.PHASE1:
+        if name == "spy":
+            continue
+        r = full.loc[name]
+        crit = {
+            "caida_ok": r["max_drawdown"] >= 0.6 * spy["max_drawdown"],
+            "sharpe_ok": r["sharpe"] >= spy["sharpe"],
+            "rentab_ok": r["cagr"] >= spy["cagr"] - 0.015,
+        }
+        beats_trend = name != "spy_trend" and r["sharpe"] > full.loc["spy_trend", "sharpe"] and \
+            r["max_drawdown"] >= full.loc["spy_trend", "max_drawdown"] - 0.02
+        c = curves[name].loc[pd.Timestamp(args.start):]
+        dsr = deflated_sharpe(c.pct_change().dropna(), n_trials=n_trials)["dsr"] if name.startswith("c2") else float("nan")
+        exam.append({"estrategia": name, **crit, "pasa": all(crit.values()),
+                     "bate_liston_2": beats_trend if name != "spy_trend" else "-", "dsr": dsr})
+    ex = pd.DataFrame(exam)
+    text = "\n".join([
+        "# Examen de la fase 1: Conspiranoico v2 sobre SPY", "",
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. Con costes, impuestos e intereses de la caja.",
+        f"Pruebas registradas de la familia conspiranoico: {n_trials}.", "",
+        "## Resultados", "", _md(df), "",
+        "## Examen (2000-2022 frente a SPY)", "",
+        "Pasa si: caída máxima <= 60 % de la de SPY, Sharpe >= SPY y rentabilidad >= SPY - 1,5 puntos.", "",
+        _md(ex), ""])
+    print(text)
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / "phase1.md").write_text(text, encoding="utf-8")
 
 
 # ============================================================================ paper
@@ -243,6 +312,11 @@ def main(argv=None):
     v.add_argument("--start", default="2000-01-01")
     v.add_argument("--end")
 
+    f1 = sub.add_parser("phase1")
+    f1.add_argument("--warmup", default="1998-01-01", help="inicio del backtest (calentamiento)")
+    f1.add_argument("--start", default="2000-01-01", help="inicio de la evaluación")
+    f1.add_argument("--end", default=None)
+
     pp = sub.add_parser("paper")
     pp.add_argument("action", choices=["step"])
     pp.add_argument("strategy")
@@ -258,7 +332,7 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
-     "validate": cmd_validate, "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
+     "validate": cmd_validate, "phase1": cmd_phase1, "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
 
 if __name__ == "__main__":
