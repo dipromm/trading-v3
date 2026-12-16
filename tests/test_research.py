@@ -152,3 +152,36 @@ def test_sec_loaders_work_on_read_only_store_without_tables(tmp_path):
     ro = MarketStore(p, read_only=True)
     assert sec_insiders.load(ro).empty
     assert sec_xbrl.quarterly_eps(ro).empty
+
+
+@pytest.mark.parametrize("name", ["insider_buys", "insider_net"])
+def test_insider_signals_no_lookahead_with_messy_real_world_rows(name, panel):
+    """Como en la SEC: importes enormes, presentaciones con años de retraso, fechas vacías
+    y directivos que operan cada año en el mismo mes."""
+    rng = np.random.default_rng(7)
+    df = _fake_insiders(panel, rng)
+    df["value"] = np.exp(rng.uniform(8, 21, len(df)))
+    late = rng.random(len(df)) < 0.15
+    df.loc[late, "trans_date"] = df.loc[late, "trans_date"] - pd.to_timedelta(rng.integers(300, 1200, late.sum()), unit="D")
+    df.loc[rng.random(len(df)) < 0.02, "known_at"] = pd.NaT
+    yearly = []
+    for y in range(6):  # un directivo rutinario que compra cada marzo
+        d = panel.dates[min(300 + 252 * y, len(panel.dates) - 40)]
+        yearly.append({**df.iloc[0].to_dict(), "owner_cik": "R", "code": "P", "trans_date": d,
+                       "filing_date": d, "known_at": d + pd.offsets.BDay(1) + pd.Timedelta(hours=21, minutes=30)})
+    df = pd.concat([df, pd.DataFrame(yearly)], ignore_index=True)
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members, {"insiders": df})
+    assert check_signal_no_lookahead(S.REGISTRY[name], p, n_dates=12) == []
+
+
+def test_routine_flag_ignores_past_trades_published_later():
+    """Una compra de hace un año que se presentó tarde (después de hoy) no puede hacer
+    "rutinario" a un directivo hoy: entonces aún no se sabía."""
+    def row(td, known):
+        return {"owner_cik": "X", "trans_date": pd.Timestamp(td), "known_at": pd.Timestamp(known)}
+    tr = pd.DataFrame([row("2010-03-10", "2010-03-12"), row("2011-03-10", "2011-03-12"),
+                       row("2012-03-10", "2014-01-01"),  # presentada con retraso
+                       row("2013-03-10", "2013-03-12")])
+    assert not S.mark_routine(tr).iloc[3]
+    tr.loc[2, "known_at"] = pd.Timestamp("2012-03-12")
+    assert S.mark_routine(tr).iloc[3]
