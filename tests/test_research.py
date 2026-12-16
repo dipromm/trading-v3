@@ -199,3 +199,16 @@ def test_insider_signals_no_lookahead_when_data_starts_late(name, panel):
     for t in (panel.dates[400], panel.dates[700]):
         part = S.REGISTRY[name](p.truncate(t)).loc[t]
         assert part.isna().equals(sig.loc[t].isna())
+
+
+def test_dollar_volume_band_excludes_the_biggest_and_uses_only_the_past():
+    from trader.universe import dollar_volume_band
+    idx = pd.bdate_range("2010-01-01", periods=100)
+    close = pd.DataFrame(10.0, index=idx, columns=[f"S{i}" for i in range(10)])
+    vol = pd.DataFrame({f"S{i}": float(1000 * (10 - i)) for i in range(10)}, index=idx)  # S0 el mayor
+    band = dollar_volume_band(close, vol, lo=2, hi=6, window=10)
+    assert list(band.columns[band.iloc[-1]]) == ["S2", "S3", "S4", "S5"]
+    vol2 = vol.copy()
+    vol2.iloc[-1, -1] = 1e9  # el último día S9 se dispara
+    early = dollar_volume_band(close.iloc[:-1], vol2.iloc[:-1], lo=2, hi=6, window=10)
+    assert early.equals(dollar_volume_band(close, vol2, lo=2, hi=6, window=10).iloc[:-1])

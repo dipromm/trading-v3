@@ -44,6 +44,27 @@ def membership_matrix(dates: pd.DatetimeIndex, symbols: list[str], path: str | P
     return out
 
 
+def dollar_volume_band(close: pd.DataFrame, volume: pd.DataFrame, lo: int = 500, hi: int = 2000,
+                       window: int = 63) -> pd.DataFrame:
+    """Universo amplio sin índice: en cada fecha, las acciones en los puestos (lo, hi] por
+    volumen medio en dólares de los últimos `window` días. Con lo=500 se quitan las
+    grandes (lo que sería el S&P 500) y quedan medianas y pequeñas, como S&P 400/600.
+    Solo usa datos hasta cada fecha."""
+    dv = (close * volume).rolling(window, min_periods=window // 2).mean()
+    rank = dv.rank(axis=1, ascending=False, method="first")
+    return (rank > lo) & (rank <= hi)
+
+
+def broad_tickers(store, min_filings: int = 5) -> list[str]:
+    """Candidatos del universo amplio: emisores con Form 4 en la SEC desde 2006 (incluye
+    empresas que ya no cotizan, aunque Yahoo casi nunca tenga sus precios)."""
+    rows = store.con.execute(
+        """SELECT symbol FROM insider_trades
+           WHERE regexp_matches(symbol, '^[A-Z]{1,5}$')
+           GROUP BY symbol HAVING count(DISTINCT filing_date) >= ? ORDER BY 1""", [min_filings]).fetchall()
+    return [r[0] for r in rows]
+
+
 def tradable(close: pd.DataFrame, volume: pd.DataFrame, members: pd.DataFrame,
              min_price: float = 5.0, min_dollar_volume: float = 5e6, window: int = 20) -> pd.DataFrame:
     """Miembros con precio >= min_price y volumen medio en dólares >= min_dollar_volume.
