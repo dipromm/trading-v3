@@ -59,3 +59,67 @@ def test_membership_real_file():
     dates = pd.bdate_range("2010-01-01", "2010-01-10")
     mm = membership_matrix(dates, ["AAPL", "ZZZZ"])
     assert mm["AAPL"].all() and not mm["ZZZZ"].any()
+
+
+def _fake_insiders(panel, rng):
+    rows = []
+    for i in range(400):
+        d = panel.dates[rng.integers(300, len(panel.dates) - 30)]
+        rows.append({"symbol": panel.close.columns[rng.integers(0, 120)], "owner_cik": str(rng.integers(0, 60)),
+                     "code": "P" if rng.random() < 0.4 else "S", "value": float(rng.uniform(5e3, 5e5)),
+                     "is_officer": bool(rng.random() < 0.5), "trans_date": d - pd.Timedelta(days=2),
+                     "filing_date": d, "known_at": d + pd.offsets.BDay(1) + pd.Timedelta(hours=21, minutes=30)})
+    return pd.DataFrame(rows)
+
+
+@pytest.mark.parametrize("name", ["insider_buys", "insider_net"])
+def test_insider_signals_no_lookahead(name, panel):
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members,
+              {"insiders": _fake_insiders(panel, np.random.default_rng(1))})
+    sig = S.REGISTRY[name](p)
+    assert (sig.fillna(0) != 0).any().any()
+    assert check_signal_no_lookahead(S.REGISTRY[name], p, n_dates=5) == []
+
+
+def test_insider_event_lands_the_day_after_filing(panel):
+    d = panel.dates[400]
+    ev = pd.DataFrame([{"symbol": "S001", "owner_cik": "1", "code": "P", "value": 1e5, "is_officer": False,
+                        "trans_date": d, "filing_date": d,
+                        "known_at": panel.dates[401] + pd.Timedelta(hours=21, minutes=30)}])
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members, {"insiders": ev})
+    sig = S.insider_buys(p)["S001"]
+    assert sig.loc[panel.dates[400]] == 0 and sig.loc[panel.dates[401]] == 1
+
+
+def test_routine_insider_is_flagged():
+    from trader.research.signals import mark_routine
+
+    dates = pd.to_datetime(["2010-03-05", "2011-03-07", "2012-03-06", "2013-03-04", "2013-07-01"])
+    t = pd.DataFrame({"owner_cik": "9", "trans_date": dates})
+    assert list(mark_routine(t)) == [False, False, False, True, False]
+
+
+def test_parse_sec_form345_zip():
+    import io
+    import zipfile
+
+    from trader.data.sec_insiders import parse_quarter_zip
+
+    sub = "ACCESSION_NUMBER\tFILING_DATE\tPERIOD_OF_REPORT\tDOCUMENT_TYPE\tISSUERCIK\tISSUERNAME\tISSUERTRADINGSYMBOL\n" \
+          "A1\t05-MAR-2015\t03-MAR-2015\t4\t320193\tAPPLE INC\taapl\n" \
+          "A2\t05-MAR-2015\t03-MAR-2015\t3\t320193\tAPPLE INC\taapl\n"
+    own = "ACCESSION_NUMBER\tRPTOWNERCIK\tRPTOWNERNAME\tRPTOWNER_RELATIONSHIP\tRPTOWNER_TITLE\n" \
+          "A1\t111\tDOE JOHN\tDirector,Officer\tCFO\n"
+    tr = "ACCESSION_NUMBER\tNONDERIV_TRANS_SK\tTRANS_DATE\tTRANS_CODE\tTRANS_SHARES\tTRANS_PRICEPERSHARE\n" \
+         "A1\t1\t03-MAR-2015\tP\t1000\t120.5\nA1\t2\t03-MAR-2015\tM\t50\t10\n"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("SUBMISSION.tsv", sub)
+        z.writestr("REPORTINGOWNER.tsv", own)
+        z.writestr("NONDERIV_TRANS.tsv", tr)
+    df = parse_quarter_zip(buf.getvalue(), "2015q1")
+    assert len(df) == 1
+    r = df.iloc[0]
+    assert r["symbol"] == "AAPL" and r["code"] == "P" and r["is_officer"] and r["is_director"]
+    assert r["value"] == pytest.approx(120500)
+    assert r["known_at"] == pd.Timestamp("2015-03-06 21:30")

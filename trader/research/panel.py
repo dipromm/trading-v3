@@ -6,7 +6,7 @@ en varias fechas y comprobando que el valor de la señal en esa fecha no cambia.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -21,6 +21,7 @@ class Panel:
     volume: pd.DataFrame
     dividends: pd.DataFrame
     members: pd.DataFrame
+    extras: dict = field(default_factory=dict)  # datos de eventos (insiders, resultados...)
 
     def __post_init__(self):
         prev = self.close.shift(1)
@@ -36,7 +37,8 @@ class Panel:
         return self.close.index
 
     def truncate(self, t: pd.Timestamp) -> "Panel":
-        return Panel(self.close.loc[:t], self.volume.loc[:t], self.dividends.loc[:t], self.members.loc[:t])
+        return Panel(self.close.loc[:t], self.volume.loc[:t], self.dividends.loc[:t], self.members.loc[:t],
+                     {k: _cut_events(v, t) for k, v in self.extras.items()})
 
     @classmethod
     def from_store(cls, store: MarketStore, symbols: list[str], start: str, end: str | None,
@@ -58,6 +60,13 @@ class Panel:
             pd.DataFrame(0.0, index=close.index, columns=close.columns)
         members = membership_matrix(close.index, list(close.columns))
         return cls(close.astype("float64"), volume.astype("float64"), dividends, members)
+
+
+def _cut_events(df: pd.DataFrame, t: pd.Timestamp) -> pd.DataFrame:
+    """Recorta una tabla de eventos a lo publicado hasta la decisión de t."""
+    if "known_at" in df:
+        return df[df["known_at"] <= pd.Timestamp(t) + pd.Timedelta(hours=22)]
+    return df
 
 
 def check_signal_no_lookahead(fn, panel: Panel, n_dates: int = 6, seed: int = 0) -> list[pd.Timestamp]:

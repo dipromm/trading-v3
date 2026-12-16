@@ -72,3 +72,66 @@ REGISTRY = {
     "rev_1m": rev_1m,
     "seasonality": seasonality,
 }
+
+
+# ============================================================================ segunda tanda
+def _event_matrix(p: Panel, events: pd.DataFrame, value_col: str) -> pd.DataFrame:
+    """Coloca cada evento en el primer día de mercado en que ya era público y suma por
+    (día, símbolo). Devuelve fechas x símbolos con 0 donde no hay eventos."""
+    out = pd.DataFrame(0.0, index=p.dates, columns=p.close.columns)
+    if events.empty:
+        return out
+    ev = events[events["symbol"].isin(out.columns)].copy()
+    # día efectivo: primer día del panel cuya decisión (22:00 UTC) es posterior a known_at
+    eff_day = ev["known_at"].dt.normalize()
+    late = ev["known_at"] > eff_day + pd.Timedelta(hours=22)
+    eff_day = eff_day + pd.to_timedelta(late.astype(int), unit="D")
+    pos = p.dates.searchsorted(eff_day.values, side="left")
+    ev = ev.assign(_pos=pos)
+    ev = ev[ev["_pos"] < len(p.dates)]
+    agg = ev.groupby(["_pos", "symbol"])[value_col].sum()
+    for (i, sym), v in agg.items():
+        out.iat[i, out.columns.get_loc(sym)] += v
+    return out
+
+
+def mark_routine(trades: pd.DataFrame) -> pd.Series:
+    """Cohen, Malloy y Pomorski (2012): un directivo es "rutinario" si operó en el mismo
+    mes natural en cada uno de los 3 años anteriores. Solo usa operaciones pasadas."""
+    t = trades[["owner_cik", "trans_date"]].copy()
+    t["ym"] = t["trans_date"].dt.year * 12 + t["trans_date"].dt.month
+    have = set(zip(t["owner_cik"], t["ym"]))
+    return pd.Series([all((o, ym - 12 * k) in have for k in (1, 2, 3)) for o, ym in zip(t["owner_cik"], t["ym"])],
+                     index=trades.index)
+
+
+def insider_buys(p: Panel, window: int = 63, min_value: float = 10_000) -> pd.DataFrame:
+    """Compradores distintos en mercado abierto (no rutinarios) en los últimos 3 meses.
+    Un directivo ejecutivo (officer) cuenta 1,5."""
+    ins = p.extras.get("insiders")
+    if ins is None or ins.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    routine = mark_routine(ins)
+    buys = ins[(ins["code"] == "P") & (ins["value"] >= min_value) & ~routine].copy()
+    # un comprador por (símbolo, día de presentación)
+    buys = buys.drop_duplicates(["symbol", "owner_cik", "filing_date"])
+    buys["w"] = np.where(buys["is_officer"], 1.5, 1.0)
+    daily = _event_matrix(p, buys, "w")
+    score = daily.rolling(window, min_periods=1).sum()
+    return score.where(p.close.notna())
+
+
+def insider_net(p: Panel, window: int = 126) -> pd.DataFrame:
+    """Compras menos ventas (en dólares, escala log) en 6 meses: para la lista negra."""
+    ins = p.extras.get("insiders")
+    if ins is None or ins.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    t = ins.copy()
+    t["signed"] = np.where(t["code"] == "P", 1.0, -1.0) * t["value"].abs().fillna(0.0)
+    daily = _event_matrix(p, t, "signed")
+    net = daily.rolling(window, min_periods=1).sum()
+    return (np.sign(net) * np.log1p(net.abs())).where(p.close.notna())
+
+
+REGISTRY["insider_buys"] = insider_buys
+REGISTRY["insider_net"] = insider_net

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 
 import pandas as pd
@@ -270,6 +271,19 @@ def cmd_universe(args, cfg):
     (out / "universe_coverage.json").write_text(json.dumps(cov, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def cmd_insiders(args, cfg):
+    from trader.data import sec_insiders
+    from trader.store import MarketStore
+
+    store = MarketStore.from_config(cfg)
+    ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
+    res = sec_insiders.ingest(store, start_year=args.start_year, user_agent=ua)
+    n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM insider_trades").fetchall()[0]
+    store.close()
+    print(json.dumps(res, indent=1))
+    print(f"Total: {n[0]} operaciones de {n[1]} símbolos")
+
+
 def cmd_signals(args, cfg):
     from trader.research import signals as S
     from trader.research.evaluate import evaluate, signal_correlation
@@ -282,6 +296,14 @@ def cmd_signals(args, cfg):
     store = MarketStore.from_config(cfg, read_only=True)
     syms = [t for t in all_tickers(since=args.load_from) if t in set(store.symbols())]
     panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"])
+    tables = {r[0] for r in store.con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+    if "insider_trades" in tables:
+        from trader.data import sec_insiders
+
+        ins = sec_insiders.load(store)
+        panel.extras["insiders"] = ins[ins["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
+    elif any(n.startswith("insider") for n in names):
+        print("Aviso: no hay datos de Form 4; ejecuta antes `python -m trader insiders update`")
     store.close()
     print(f"Panel: {panel.close.shape[1]} acciones, {panel.close.shape[0]} días")
     rs = RunStore.from_config(cfg)
@@ -416,6 +438,10 @@ def main(argv=None):
     un.add_argument("--since", default="1998-01-01")
     un.add_argument("--refresh", action="store_true", help="volver a bajar también los que ya están")
 
+    ip = sub.add_parser("insiders")
+    ip.add_argument("action", choices=["update"])
+    ip.add_argument("--start-year", type=int, default=2003)
+
     sg = sub.add_parser("signals")
     sg.add_argument("action", choices=["test"])
     sg.add_argument("names", nargs="*")
@@ -441,6 +467,7 @@ def main(argv=None):
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
      "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals,
+     "insiders": cmd_insiders,
      "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
 
