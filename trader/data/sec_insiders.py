@@ -25,7 +25,7 @@ import requests
 from trader.store import BAR_KNOWN_UTC, MarketStore
 
 log = logging.getLogger(__name__)
-URL = "https://www.sec.gov/files/structureddata/data/form-345-data-sets/{y}q{q}_form345.zip"
+URL = "https://www.sec.gov/files/structureddata/data/insider-transactions-data-sets/{y}q{q}_form345.zip"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS insider_trades (
@@ -97,8 +97,11 @@ def ingest(store: MarketStore, start_year: int = 2003, end: pd.Timestamp | None 
                 continue
             r = requests.get(URL.format(y=y, q=q), headers={"User-Agent": ua}, timeout=120)
             if r.status_code == 404:
-                out[qs] = 0
-                continue
+                q_end = pd.Timestamp(year=y, month=3 * q, day=1) + pd.offsets.MonthEnd(0)
+                if (end - q_end).days < 75:  # la SEC aun no lo ha publicado
+                    out[qs] = 0
+                    continue
+                raise RuntimeError(f"SEC 404 en {qs} ({URL.format(y=y, q=q)}): ¿ha cambiado la ruta?")
             r.raise_for_status()
             df = parse_quarter_zip(r.content, qs)
             store.con.register("ins", df)
