@@ -135,3 +135,43 @@ def insider_net(p: Panel, window: int = 126) -> pd.DataFrame:
 
 REGISTRY["insider_buys"] = insider_buys
 REGISTRY["insider_net"] = insider_net
+
+
+def compute_sue(eps: pd.DataFrame, min_hist: int = 4, hist: int = 8) -> pd.DataFrame:
+    """Sorpresa estandarizada de resultados sin analistas (paseo aleatorio estacional):
+    SUE = (EPS del trimestre - EPS del mismo trimestre del año anterior) / desviación de
+    esas diferencias en los 8 trimestres previos. Una fila por trimestre, con su known_at."""
+    rows = []
+    for sym, g in eps.sort_values("period_end").groupby("symbol"):
+        g = g.reset_index(drop=True)
+        diffs = []
+        for i, r in g.iterrows():
+            prev = g[(g["period_end"] <= r["period_end"] - pd.Timedelta(days=340)) &
+                     (g["period_end"] >= r["period_end"] - pd.Timedelta(days=390))]
+            if prev.empty:
+                continue
+            d = r["value"] - prev["value"].iloc[-1]
+            past = diffs[-hist:]
+            if len(past) >= min_hist:
+                sd = float(np.std(past, ddof=1))
+                if sd > 0:
+                    rows.append({"symbol": sym, "period_end": r["period_end"], "sue": d / sd,
+                                 "known_at": r["known_at"]})
+            diffs.append(d)
+    return pd.DataFrame(rows, columns=["symbol", "period_end", "sue", "known_at"])
+
+
+def pead(p: Panel, hold: int = 63) -> pd.DataFrame:
+    """Deriva tras la sorpresa de resultados: la última SUE publicada, válida 3 meses."""
+    sue = p.extras.get("sue")
+    if sue is None or sue.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    ev = sue.assign(sue=sue["sue"].clip(-10, 10))
+    placed = _event_matrix(p, ev.assign(one=1.0), "one")
+    vals = _event_matrix(p, ev, "sue")
+    # si en un día hay dos trimestres (raro), media
+    daily = (vals / placed).where(placed > 0)
+    return daily.ffill(limit=hold).where(p.close.notna())
+
+
+REGISTRY["pead"] = pead

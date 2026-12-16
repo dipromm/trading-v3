@@ -123,3 +123,22 @@ def test_parse_sec_form345_zip():
     assert r["symbol"] == "AAPL" and r["code"] == "P" and r["is_officer"] and r["is_director"]
     assert r["value"] == pytest.approx(120500)
     assert r["known_at"] == pd.Timestamp("2015-03-06 21:30")
+
+
+def test_sue_and_pead(panel):
+    from trader.research.signals import compute_sue, pead
+
+    rows = []
+    rng = np.random.default_rng(2)
+    for sym in panel.close.columns[:60]:
+        for k, q in enumerate(pd.date_range("2005-03-31", "2010-06-30", freq="QE")):
+            filed = q + pd.Timedelta(days=35)
+            rows.append({"symbol": sym, "period_end": q, "value": 1 + 0.02 * k + rng.normal(0, 0.1),
+                         "filed": filed, "known_at": filed + pd.offsets.BDay(1) + pd.Timedelta(hours=21, minutes=30)})
+    eps = pd.DataFrame(rows)
+    sue = compute_sue(eps)
+    assert len(sue) > 0 and sue["sue"].notna().all()
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members, {"sue": sue})
+    sig = pead(p)
+    assert sig.notna().any().any()
+    assert check_signal_no_lookahead(pead, p, n_dates=5) == []

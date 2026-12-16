@@ -284,6 +284,21 @@ def cmd_insiders(args, cfg):
     print(f"Total: {n[0]} operaciones de {n[1]} símbolos")
 
 
+def cmd_earnings(args, cfg):
+    from trader.data import sec_xbrl
+    from trader.store import MarketStore
+    from trader.universe import all_tickers
+
+    store = MarketStore.from_config(cfg)
+    syms = [t for t in all_tickers(since="2008-01-01") if t in set(store.symbols())]
+    ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
+    res = sec_xbrl.ingest(store, syms, user_agent=ua)
+    n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM eps_facts").fetchall()[0]
+    store.close()
+    print(f"Empresas nuevas: {len(res)}; sin CIK: {sum(v == -2 for v in res.values())}; "
+          f"errores: {sum(v == -1 for v in res.values())}. Total: {n[0]} datos de {n[1]} empresas")
+
+
 def cmd_signals(args, cfg):
     from trader.research import signals as S
     from trader.research.evaluate import evaluate, signal_correlation
@@ -304,6 +319,14 @@ def cmd_signals(args, cfg):
         panel.extras["insiders"] = ins[ins["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
     elif any(n.startswith("insider") for n in names):
         print("Aviso: no hay datos de Form 4; ejecuta antes `python -m trader insiders update`")
+    if "eps_facts" in tables and "pead" in names:
+        from trader.data import sec_xbrl
+        from trader.research.signals import compute_sue
+
+        sue = compute_sue(sec_xbrl.quarterly_eps(store))
+        panel.extras["sue"] = sue[sue["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
+    elif "pead" in names:
+        print("Aviso: no hay datos de resultados; ejecuta antes `python -m trader earnings update`")
     store.close()
     print(f"Panel: {panel.close.shape[1]} acciones, {panel.close.shape[0]} días")
     rs = RunStore.from_config(cfg)
@@ -442,6 +465,9 @@ def main(argv=None):
     ip.add_argument("action", choices=["update"])
     ip.add_argument("--start-year", type=int, default=2003)
 
+    ea = sub.add_parser("earnings")
+    ea.add_argument("action", choices=["update"])
+
     sg = sub.add_parser("signals")
     sg.add_argument("action", choices=["test"])
     sg.add_argument("names", nargs="*")
@@ -467,7 +493,7 @@ def main(argv=None):
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
      "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals,
-     "insiders": cmd_insiders,
+     "insiders": cmd_insiders, "earnings": cmd_earnings,
      "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
 
