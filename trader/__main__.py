@@ -16,6 +16,7 @@ import logging
 import os
 import sys
 
+import numpy as np
 import pandas as pd
 
 from trader import metrics, strategies
@@ -335,6 +336,14 @@ def cmd_signals(args, cfg):
         fn = S.REGISTRY[name]
         leaks = check_signal_no_lookahead(fn, panel, n_dates=4)
         sig = fn(panel)
+        if leaks:  # diagnóstico: qué acciones cambian si se recorta el futuro
+            t = leaks[0]
+            a, b = sig.loc[t], fn(panel.truncate(t)).loc[t]
+            diff = (a - b).abs().where(a.notna() & b.notna(), np.inf).where(a.notna() | b.notna(), 0.0)
+            top = diff[diff > 0].sort_values(ascending=False).head(5)
+            print(f"FUGA en {name} el {t.date()} ({int((diff > 0).sum())} acciones distintas):")
+            for sym in top.index:
+                print(f"   {sym}: completo={a[sym]!r} recortado={b[sym]!r}")
         sigs[name] = sig
         r = evaluate(sig, panel, start=args.start, cost_bps=args.cost_bps, min_names=args.min_names)
         r["leak_free"] = not leaks

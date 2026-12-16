@@ -81,7 +81,7 @@ def _event_matrix(p: Panel, events: pd.DataFrame, value_col: str) -> pd.DataFram
     out = pd.DataFrame(0.0, index=p.dates, columns=p.close.columns)
     if events.empty:
         return out
-    ev = events[events["symbol"].isin(out.columns)].copy()
+    ev = events[events["symbol"].isin(out.columns) & events["known_at"].notna()].copy()
     # día efectivo: primer día del panel cuya decisión (22:00 UTC) es posterior a known_at
     eff_day = ev["known_at"].dt.normalize()
     late = ev["known_at"] > eff_day + pd.Timedelta(hours=22)
@@ -95,14 +95,36 @@ def _event_matrix(p: Panel, events: pd.DataFrame, value_col: str) -> pd.DataFram
     return out
 
 
+def _from_first_event(p: Panel, events: pd.DataFrame, sig: pd.DataFrame) -> pd.DataFrame:
+    """NaN antes de que exista ningún evento publicado: sin datos no es lo mismo que 0
+    (y así la señal no depende de si el futuro trae datos)."""
+    k = events["known_at"].dropna()
+    if k.empty:
+        return sig * np.nan
+    first = k.min()
+    decision = p.dates + pd.Timedelta(hours=22)
+    return sig.where(pd.Series(decision >= first, index=p.dates), axis=0)
+
+
 def mark_routine(trades: pd.DataFrame) -> pd.Series:
     """Cohen, Malloy y Pomorski (2012): un directivo es "rutinario" si operó en el mismo
-    mes natural en cada uno de los 3 años anteriores. Solo usa operaciones pasadas."""
+    mes natural en cada uno de los 3 años anteriores. Solo cuenta operaciones pasadas que
+    ya eran públicas cuando se publicó esta (hay presentaciones con años de retraso)."""
     t = trades[["owner_cik", "trans_date"]].copy()
     t["ym"] = t["trans_date"].dt.year * 12 + t["trans_date"].dt.month
-    have = set(zip(t["owner_cik"], t["ym"]))
-    return pd.Series([all((o, ym - 12 * k) in have for k in (1, 2, 3)) for o, ym in zip(t["owner_cik"], t["ym"])],
-                     index=trades.index)
+    known = trades["known_at"] if "known_at" in trades else pd.Series(pd.Timestamp.min, index=trades.index)
+    t["known_at"] = known
+    first = t.groupby(["owner_cik", "ym"])["known_at"].min().to_dict()
+    out = []
+    for o, ym, k in zip(t["owner_cik"], t["ym"], t["known_at"]):
+        ok = True
+        for j in (1, 2, 3):
+            f = first.get((o, ym - 12 * j))
+            if f is None or pd.isna(f) or (pd.notna(k) and f > k):
+                ok = False
+                break
+        out.append(ok)
+    return pd.Series(out, index=trades.index)
 
 
 def insider_buys(p: Panel, window: int = 63, min_value: float = 10_000) -> pd.DataFrame:
@@ -117,8 +139,9 @@ def insider_buys(p: Panel, window: int = 63, min_value: float = 10_000) -> pd.Da
     buys = buys.drop_duplicates(["symbol", "owner_cik", "filing_date"])
     buys["w"] = np.where(buys["is_officer"], 1.5, 1.0)
     daily = _event_matrix(p, buys, "w")
-    score = daily.rolling(window, min_periods=1).sum()
-    return score.where(p.close.notna())
+    # redondeo: la suma móvil arrastra restos de coma flotante que dependen de la historia
+    score = daily.rolling(window, min_periods=1).sum().round(6)
+    return _from_first_event(p, ins, score.where(p.close.notna()))
 
 
 def insider_net(p: Panel, window: int = 126) -> pd.DataFrame:
@@ -129,8 +152,8 @@ def insider_net(p: Panel, window: int = 126) -> pd.DataFrame:
     t = ins.copy()
     t["signed"] = np.where(t["code"] == "P", 1.0, -1.0) * t["value"].abs().fillna(0.0)
     daily = _event_matrix(p, t, "signed")
-    net = daily.rolling(window, min_periods=1).sum()
-    return (np.sign(net) * np.log1p(net.abs())).where(p.close.notna())
+    net = daily.rolling(window, min_periods=1).sum().round(0)  # a dólares: ver insider_buys
+    return _from_first_event(p, ins, (np.sign(net) * np.log1p(net.abs())).where(p.close.notna()))
 
 
 REGISTRY["insider_buys"] = insider_buys
