@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+data/
+reports/
+config/local.yaml
+.env
+.pytest_cache/

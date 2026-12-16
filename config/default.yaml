@@ -1,0 +1,49 @@
+# Configuración por defecto. No se edita para experimentos: se crea otro YAML
+# con solo las claves que cambian y se pasa con --config.
+
+paths:
+  data_dir: data            # market.duckdb, news.duckdb, runs.duckdb
+
+# Periodo bloqueado (holdout). Nadie lo mira hasta la fase 3.
+# En modo "research" el motor se niega a leer datos desde esta fecha.
+holdout:
+  start: "2023-01-01"
+
+engine:
+  initial_cash: 100000.0
+  fill: next_open           # las órdenes decididas tras el cierre de D se ejecutan en la apertura de D+1
+  fractional_shares: true   # IBKR permite fracciones en acciones de EE. UU.
+  min_trade_value: 50.0     # no se mandan órdenes más pequeñas (evita comisiones mínimas absurdas)
+
+costs:
+  # IBKR Pro "fixed": 0,005 $/acción, mínimo 1 $, máximo 1 % del valor de la orden.
+  commission_per_share: 0.005
+  commission_min: 1.0
+  commission_max_pct: 0.01
+  slippage_bps: 5.0         # deslizamiento + media horquilla, por lado
+
+tax:
+  enabled: true
+  # Base del ahorro en España (tramos 2025+). Se aplica al neto anual realizado.
+  brackets:                 # [hasta, tipo]; null = sin límite
+    - [6000, 0.19]
+    - [50000, 0.21]
+    - [200000, 0.23]
+    - [300000, 0.27]
+    - [null, 0.30]
+  loss_carryforward_years: 4
+  dividend_withholding: 0.15   # retención en origen con W-8BEN, deducible
+  wash_rule_days: 61           # regla de los dos meses: bloquea recompras tras vender con pérdida
+
+benchmarks:
+  spy: SPY
+  factor_etfs: [MTUM, QUAL]
+
+news:
+  sec_user_agent: "trader-v3 research contact@example.com"   # la SEC exige nombre y correo: cámbialo en config/local.yaml
+  finnhub_symbols: [SPY, AAPL, MSFT, NVDA, AMZN, GOOGL, META, JPM, XOM, UNH]
+  rss_feeds:
+    prnewswire: https://www.prnewswire.com/rss/news-releases-list.rss
+    globenewswire: https://www.globenewswire.com/RssFeed/orgclass/1/feedTitle/GlobeNewswire%20-%20News%20about%20Public%20Companies
+    businesswire: https://feed.businesswire.com/rss/home/?rss=G1QFDERJXkJeGVtRWA==
+  sec_forms: ["8-K", "4", "10-K", "10-Q", "NT 10-K", "NT 10-Q", "SC 13D", "144"]

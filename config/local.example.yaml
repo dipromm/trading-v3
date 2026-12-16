@@ -1,0 +1,5 @@
+# Copia este archivo a config/local.yaml (no se sube a GitHub) y pon tus datos.
+news:
+  # La SEC exige identificarse con nombre y correo en cada petición.
+  sec_user_agent: "Nombre Apellido tu-correo@ejemplo.com"
+# La clave de Finnhub va en la variable de entorno FINNHUB_API_KEY (gratis en finnhub.io).

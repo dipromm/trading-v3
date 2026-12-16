@@ -1,0 +1,8 @@
+[project]
+name = "trader-v3"
+version = "0.1.0"
+description = "Sistema de trading v3: motor único backtest/paper, datos point-in-time y archivo propio de noticias"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
