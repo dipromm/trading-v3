@@ -50,6 +50,13 @@ CREATE TABLE IF NOT EXISTS news_fetch_log (
 """
 
 
+def _scrub(text: str) -> str:
+    """Quita claves de las URLs de un mensaje de error antes de mostrarlo o guardarlo."""
+    import re
+
+    return re.sub(r"(token|apikey|api_key|key)=[^&\s]+", r"\1=<oculto>", text, flags=re.I)
+
+
 def _now() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC").tz_localize(None)
 
@@ -181,11 +188,14 @@ def fetch_finnhub(symbols: list[str], token: str, days_back: int = 2) -> list[di
     calls = [("general", f"{base}/news", {"category": "general"})]
     calls += [(s, f"{base}/company-news", {"symbol": s, "from": str(frm), "to": str(today)}) for s in symbols]
     for sym, url, params in calls:
-        r = requests.get(url, params={**params, "token": token}, timeout=30)
+        # la clave va en cabecera, no en la URL, para que no acabe en logs ni en errores
+        hdr = {"X-Finnhub-Token": token}
+        r = requests.get(url, params=params, headers=hdr, timeout=30)
         if r.status_code == 429:
             time.sleep(60)
-            r = requests.get(url, params={**params, "token": token}, timeout=30)
-        r.raise_for_status()
+            r = requests.get(url, params=params, headers=hdr, timeout=30)
+        if r.status_code >= 400:
+            raise RuntimeError(f"Finnhub HTTP {r.status_code} en {url.rsplit('/', 1)[-1]}")
         for e in r.json() or []:
             out.append({
                 "id": _id("finnhub", str(e.get("id") or e.get("url"))), "source": "finnhub",
@@ -210,8 +220,9 @@ def collect_once(cfg: dict, archive: NewsArchive) -> dict[str, int]:
             archive.log_fetch(source, True, len(items), n)
             result[source] = n
         except Exception as e:  # una fuente caída no para las demás
-            log.warning("%s: %s", source, e)
-            archive.log_fetch(source, False, 0, 0, str(e)[:500])
+            msg = _scrub(str(e))[:500]
+            log.warning("%s: %s", source, msg)
+            archive.log_fetch(source, False, 0, 0, msg)
             result[source] = -1
 
     ua = os.environ.get("SEC_USER_AGENT") or ncfg["sec_user_agent"]
