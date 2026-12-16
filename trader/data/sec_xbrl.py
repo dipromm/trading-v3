@@ -111,9 +111,15 @@ def ingest(store: MarketStore, symbols: list[str], user_agent: str | None = None
     return out
 
 
+def _has_table(store: MarketStore, name: str) -> bool:
+    return bool(store.con.execute(
+        "SELECT count(*) FROM information_schema.tables WHERE table_name = ?", [name]).fetchall()[0][0])
+
+
 def quarterly_eps(store: MarketStore) -> pd.DataFrame:
     """EPS de trimestres (60-120 días), primera versión presentada de cada uno."""
-    store.con.execute(SCHEMA)
+    if not _has_table(store, "eps_facts"):  # la conexión puede ser de solo lectura
+        return pd.DataFrame(columns=["symbol", "period_end", "value", "filed", "known_at"])
     df = store.con.execute(
         """
         SELECT symbol, period_end, value, filed, known_at FROM eps_facts

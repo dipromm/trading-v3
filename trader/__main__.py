@@ -463,7 +463,7 @@ def main(argv=None):
 
     ip = sub.add_parser("insiders")
     ip.add_argument("action", choices=["update"])
-    ip.add_argument("--start-year", type=int, default=2003)
+    ip.add_argument("--start-year", type=int, default=2006)  # la SEC no tiene ZIP anteriores
 
     ea = sub.add_parser("earnings")
     ea.add_argument("action", choices=["update"])

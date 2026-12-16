@@ -37,9 +37,14 @@ CREATE TABLE IF NOT EXISTS insider_trades (
 """
 
 
+def _has_table(store: MarketStore, name: str) -> bool:
+    return bool(store.con.execute(
+        "SELECT count(*) FROM information_schema.tables WHERE table_name = ?", [name]).fetchall()[0][0])
+
+
 def _date(s: pd.Series) -> pd.Series:
     d = pd.to_datetime(s, format="%d-%b-%Y", errors="coerce")
-    return d.fillna(pd.to_datetime(s, errors="coerce"))
+    return d.fillna(pd.to_datetime(s, format="mixed", errors="coerce"))
 
 
 def _read(z: zipfile.ZipFile, stem: str) -> pd.DataFrame:
@@ -81,7 +86,7 @@ def parse_quarter_zip(content: bytes, quarter: str) -> pd.DataFrame:
     return out.dropna(subset=["filing_date", "trans_date"])
 
 
-def ingest(store: MarketStore, start_year: int = 2003, end: pd.Timestamp | None = None,
+def ingest(store: MarketStore, start_year: int = 2006, end: pd.Timestamp | None = None,
            user_agent: str | None = None) -> dict[str, int]:
     store.con.execute(SCHEMA)
     ua = user_agent or os.environ.get("SEC_USER_AGENT") or "trader-v3 research contact@example.com"
@@ -98,7 +103,7 @@ def ingest(store: MarketStore, start_year: int = 2003, end: pd.Timestamp | None 
             r = requests.get(URL.format(y=y, q=q), headers={"User-Agent": ua}, timeout=120)
             if r.status_code == 404:
                 q_end = pd.Timestamp(year=y, month=3 * q, day=1) + pd.offsets.MonthEnd(0)
-                if (end - q_end).days < 75:  # la SEC aun no lo ha publicado
+                if (end - q_end).days < 270:  # la SEC publica con varios meses de retraso
                     out[qs] = 0
                     continue
                 raise RuntimeError(f"SEC 404 en {qs} ({URL.format(y=y, q=q)}): ¿ha cambiado la ruta?")
@@ -114,7 +119,8 @@ def ingest(store: MarketStore, start_year: int = 2003, end: pd.Timestamp | None 
 
 
 def load(store: MarketStore) -> pd.DataFrame:
-    store.con.execute(SCHEMA)
+    if not _has_table(store, "insider_trades"):  # la conexión puede ser de solo lectura
+        return pd.DataFrame(columns=["trans_date", "filing_date"])
     df = store.con.execute("SELECT * FROM insider_trades").df()
     for c in ("trans_date", "filing_date"):
         df[c] = pd.to_datetime(df[c])

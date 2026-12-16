@@ -142,3 +142,13 @@ def test_sue_and_pead(panel):
     sig = pead(p)
     assert sig.notna().any().any()
     assert check_signal_no_lookahead(pead, p, n_dates=5) == []
+
+
+def test_sec_loaders_work_on_read_only_store_without_tables(tmp_path):
+    from trader.store import MarketStore
+    from trader.data import sec_insiders, sec_xbrl
+    p = tmp_path / "m.duckdb"
+    MarketStore(p).con.close()
+    ro = MarketStore(p, read_only=True)
+    assert sec_insiders.load(ro).empty
+    assert sec_xbrl.quarterly_eps(ro).empty
