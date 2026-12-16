@@ -79,7 +79,7 @@ def evaluate(signal: pd.DataFrame, p: Panel, start=None, end=None, h: int = 21,
 
     out = {
         "months": n, "avg_names": float(df["n"].mean()),
-        "ic_mean": float(ic_mean), "ic_t": float(ic_mean / ic_sd * math.sqrt(n)) if ic_sd > 0 else 0.0,
+        "ic_mean": float(ic_mean), "ic_t": float(ic_mean / ic_sd * math.sqrt(n)) if ic_sd > 1e-12 else math.copysign(math.inf, ic_mean),
         "spread_ann": ann(df["spread"]),
         "years_q5_beats_q1": float((by_year > 0).mean()),
         "spread_first_half": float(first), "spread_second_half": float(second),
