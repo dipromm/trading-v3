@@ -291,7 +291,7 @@ def gross_profitability(p: Panel, hold: int = 260) -> pd.DataFrame:
         return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
     rows = []
     for sym, g in gp.sort_values("period_end").groupby("symbol"):
-        a = at[at["symbol"] == sym].sort_values("known_at")
+        a = at[at["symbol"] == sym].sort_values(["known_at", "period_end"], kind="mergesort")  # empates: el periodo más reciente
         if a.empty:
             continue
         ends, vals, kn = g["period_end"].to_numpy(), g["value"].to_numpy(), g["known_at"].to_numpy()
@@ -307,7 +307,7 @@ def gross_profitability(p: Panel, hold: int = 260) -> pd.DataFrame:
             rows.append((sym, kn[i], float(vals[ok].sum() / av[j])))
     if gpa is not None and len(gpa):
         for sym, g in gpa.groupby("symbol"):
-            a = at[at["symbol"] == sym].sort_values("known_at")
+            a = at[at["symbol"] == sym].sort_values(["known_at", "period_end"], kind="mergesort")  # empates: el periodo más reciente
             ak, av = a["known_at"].to_numpy(), a["value"].to_numpy()
             for k, v in zip(g["known_at"].to_numpy(), g["value"].to_numpy()):
                 j = np.searchsorted(ak, k, side="right") - 1
