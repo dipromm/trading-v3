@@ -354,6 +354,13 @@ def _load_extras(store, panel, names, cfg, load_from):
             panel.extras["splits"] = acts[(acts["kind"] == "split") & (acts["date"] < hs)]
         else:
             print("Aviso: no hay acciones en circulación; ejecuta antes `python -m trader earnings update`")
+    if "lazy_prices" in want:
+        from trader.data import sec_text
+
+        if "text_sim" in tables:
+            panel.extras["text_sim"] = cut(sec_text.load(store))
+        else:
+            print("Aviso: no hay parecidos de 10-K; ejecuta antes `python -m trader text update`")
     if want & {"asset_growth", "gross_profitability"}:
         if "xbrl_facts" in tables:
             panel.extras["assets"] = cut(sec_xbrl.concept_facts(store, "Assets"))
@@ -380,6 +387,24 @@ def cmd_fundamentals(args, cfg):
         print(f"{concept}: empresas nuevas {len(res)}; errores {sum(v == -1 for v in res.values())}; "
               f"total {n[0]} datos de {n[1]} empresas")
     store.close()
+
+
+def cmd_text(args, cfg):
+    from trader.data import sec_text
+    from trader.store import MarketStore
+    from trader.universe import all_tickers, broad_tickers
+
+    store = MarketStore.from_config(cfg)
+    have = set(store.symbols())
+    syms = [t for t in (broad_tickers(store) if args.broad else all_tickers(since="2008-01-01")) if t in have]
+    if args.limit:
+        syms = syms[: args.limit]
+    ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
+    res = sec_text.ingest(store, syms, user_agent=ua)
+    n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM text_sim").fetchall()[0]
+    store.close()
+    print(f"10-K: empresas nuevas {len(res)}; sin CIK {sum(v == -2 for v in res.values())}; "
+          f"errores {sum(v == -1 for v in res.values())}; total {n[0]} comparaciones de {n[1]} empresas")
 
 
 def cmd_signals(args, cfg):
@@ -667,6 +692,11 @@ def main(argv=None):
     fu.add_argument("--broad", action="store_true")
     fu.add_argument("--concepts", nargs="+", default=["Assets", "GrossProfit"])
 
+    tx = sub.add_parser("text")
+    tx.add_argument("action", choices=["update"])
+    tx.add_argument("--broad", action="store_true")
+    tx.add_argument("--limit", type=int, help="solo las primeras N empresas (prueba)")
+
     pf = sub.add_parser("portfolio")
     pf.add_argument("action", choices=["test"])
     pf.add_argument("--signal", default="net_issuance")
@@ -691,7 +721,7 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
-     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio, "fundamentals": cmd_fundamentals,
+     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio, "fundamentals": cmd_fundamentals, "text": cmd_text,
      "insiders": cmd_insiders, "earnings": cmd_earnings,
      "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
