@@ -578,6 +578,97 @@ def cmd_portfolio(args, cfg):
     (out / f"phase3_{args.signal}.md").write_text(text, encoding="utf-8")
 
 
+# ============================================================================ rotación
+def cmd_rotation_update(args, cfg):
+    from trader.data.yahoo import ingest
+    from trader.store import MarketStore
+    from trader.strategies.rotation import all_symbols
+
+    store = MarketStore.from_config(cfg)
+    res = ingest(store, all_symbols(), start="1993-01-01")
+    store.close()
+    print(json.dumps(res, indent=2))
+
+
+def cmd_rotation_test(args, cfg):
+    """Examen de la rotación con ETFs frente a SPY y al motor de riesgo solo (c2_votes).
+
+    Pasa si, con costes e impuestos, en todo el periodo: Sharpe >= SPY y >= c2_votes,
+    rentabilidad >= SPY - 1,5 puntos, caída máxima <= 60 % de la de SPY; Sharpe >= SPY en
+    las dos mitades; y Sharpe deflactado >= 0,9 contando todas las pruebas de la familia."""
+    from trader.engine.engine import Engine
+    from trader.runs import RunStore
+    from trader.strategies.benchmarks import BuyHold
+    from trader.strategies.conspiranoico import ConspiranoicoV2
+    from trader.strategies.rotation import EqualWeightAvailable, Rotation, all_symbols
+    from trader.validation.stats import deflated_sharpe
+
+    syms = all_symbols()
+    m = _market(cfg, syms, args.load_from, args.end)
+    have = [s for s in syms if s in m.symbols]
+    print(f"ETF con datos: {len(have)}/{len(syms)}; faltan: {sorted(set(syms) - set(have))}")
+    strats = {
+        "spy": BuyHold("SPY"),
+        "c2_votes": ConspiranoicoV2(mode="votes"),
+        "todos_igual_peso": EqualWeightAvailable(have),
+        "rot5": Rotation(n=5, keep=8, symbols=have, label="rot5"),
+        "rot5_va": Rotation(n=5, keep=8, vol_adjust=True, symbols=have, label="rot5_va"),
+        "rot5_c2": Rotation(n=5, keep=8, overlay=ConspiranoicoV2(mode="votes"), symbols=have, label="rot5_c2"),
+    }
+    rows, curves = [], {}
+    rs = RunStore.from_config(cfg)
+    for label, strat in strats.items():
+        eng = Engine(cfg, m, strat)
+        eq = eng.run(args.start, args.end)
+        summ = metrics.summary(eq["equity"], eng.state.totals)
+        fam = "rotation" if label.startswith("rot") else None
+        rs.finish_run(rs.new_run("backtest", strat, cfg, family=fam, note="rotacion"), eng, summ)
+        curves[label] = eq["equity"]
+        fills = pd.DataFrame(eng.fills)
+        rows.append({"estrategia": label, "cagr": summ["cagr"], "vol": summ["vol"], "sharpe": summ["sharpe"],
+                     "max_drawdown": summ["max_drawdown"],
+                     "operaciones": int((fills["shares"] != 0).sum()) if len(fills) else 0,
+                     **{k: v for k, v in eng.state.totals.items() if k in ("commission", "tax", "traded_value")}})
+        print(f"{label}: {summ['cagr']:.2%} al año, Sharpe {summ['sharpe']:.2f}, caída máx {summ['max_drawdown']:.1%}")
+    n_trials = max(rs.n_trials("rotation"), 1)
+    rs.close()
+    full = pd.DataFrame(rows).set_index("estrategia")
+    start = curves["spy"].index[0]
+    mid = start + (curves["spy"].index[-1] - start) / 2
+    halves, half_sh = [], {}
+    for label, c in curves.items():
+        for name, part in (("1ª mitad", c.loc[:mid]), ("2ª mitad", c.loc[mid:])):
+            sm = metrics.summary(part / part.iloc[0])
+            half_sh[(label, name)] = sm["sharpe"]
+            halves.append({"estrategia": label, "periodo": name, "cagr": sm["cagr"], "sharpe": sm["sharpe"],
+                           "max_drawdown": sm["max_drawdown"]})
+    spy, c2 = full.loc["spy"], full.loc["c2_votes"]
+    exam = []
+    for label in [k for k in strats if k.startswith("rot")]:
+        r = full.loc[label]
+        crit = {
+            "sharpe_ok": r["sharpe"] >= spy["sharpe"] and r["sharpe"] >= c2["sharpe"],
+            "rentab_ok": r["cagr"] >= spy["cagr"] - 0.015,
+            "caida_ok": r["max_drawdown"] >= 0.6 * spy["max_drawdown"],
+            "mitades_ok": all(half_sh[(label, h)] >= half_sh[("spy", h)] for h in ("1ª mitad", "2ª mitad")),
+        }
+        dsr = deflated_sharpe(curves[label].pct_change().dropna(), n_trials=n_trials)["dsr"]
+        crit["dsr_ok"] = dsr >= 0.9
+        exam.append({"estrategia": label, **crit, "dsr": dsr, "pasa": all(crit.values())})
+    text = "\n".join([
+        "# Rotación entre mercados con ETFs", "",
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. {args.start} a {args.end}, con costes IBKR, impuestos"
+        f" españoles e intereses de la caja. ETF con datos: {len(have)}. Pruebas de la familia rotación: {n_trials}.",
+        "", "## Resultados", "", _md(pd.DataFrame(rows)), "", "## Por mitades", "", _md(pd.DataFrame(halves)), "",
+        "## Examen", "",
+        "Pasa si: Sharpe >= SPY y >= c2_votes, rentabilidad >= SPY - 1,5 puntos, caída máxima <= 60 % de la"
+        " de SPY, Sharpe >= SPY en las dos mitades y Sharpe deflactado >= 0,9.", "", _md(pd.DataFrame(exam)), ""])
+    print(text)
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / "rotation.md").write_text(text, encoding="utf-8")
+
+
 # ============================================================================ paper
 def cmd_paper_step(args, cfg):
     from trader.engine.engine import Engine, State
@@ -706,6 +797,15 @@ def main(argv=None):
     pf.add_argument("--start", default="2006-01-01")
     pf.add_argument("--end", default="2022-12-31")
 
+    ro = sub.add_parser("rotation")
+    ro_sub = ro.add_subparsers(dest="action", required=True)
+    ro_sub.add_parser("update").set_defaults(func=cmd_rotation_update)
+    rt = ro_sub.add_parser("test")
+    rt.add_argument("--load-from", default="1998-01-01")
+    rt.add_argument("--start", default="2004-01-01")
+    rt.add_argument("--end", default="2022-12-31")
+    rt.set_defaults(func=cmd_rotation_test)
+
     pp = sub.add_parser("paper")
     pp.add_argument("action", choices=["step"])
     pp.add_argument("strategy")
@@ -722,7 +822,7 @@ def main(argv=None):
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
      "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio, "fundamentals": cmd_fundamentals, "text": cmd_text,
-     "insiders": cmd_insiders, "earnings": cmd_earnings,
+     "insiders": cmd_insiders, "earnings": cmd_earnings, "rotation": lambda a, c: a.func(a, c),
      "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
 
