@@ -359,3 +359,12 @@ def make_combo(parts: list[str]):
 
     combo.__name__ = "combo_" + "+".join(parts)
     return combo
+
+
+def _ml_gbm(p: Panel) -> pd.DataFrame:
+    from trader.research.ml import ml_gbm
+
+    return ml_gbm(p)
+
+
+REGISTRY["ml_gbm"] = _ml_gbm

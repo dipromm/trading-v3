@@ -327,6 +327,10 @@ def _load_extras(store, panel, names, cfg, load_from):
         return df[df["known_at"] < hs]
 
     want = set(names)
+    if "ml_gbm" in want:
+        from trader.research.ml import ML_FEATURES
+
+        want |= set(ML_FEATURES)
     if want & {"insider_buys", "insider_net"}:
         if "insider_trades" in tables:
             from trader.data import sec_insiders

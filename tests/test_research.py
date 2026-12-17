@@ -279,3 +279,12 @@ def test_gross_profitability_ties_in_assets_publication_do_not_depend_on_history
     p = Panel(panel.close, panel.volume, panel.dividends, panel.members,
               {"assets": at, "gross_profit": gp.iloc[:0], "gross_profit_annual": gp})
     assert check_signal_no_lookahead(S.gross_profitability, p, n_dates=12) == []
+
+
+def test_ml_gbm_walk_forward_has_no_lookahead(panel):
+    from trader.research.ml import ml_gbm
+
+    sig = ml_gbm(panel)
+    assert sig.loc["2008-03-31":].notna().any().any()  # predice tras 3 años
+    assert sig.loc[:"2007-12-31"].isna().all().all()
+    assert check_signal_no_lookahead(ml_gbm, panel, n_dates=3) == []
