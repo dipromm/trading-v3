@@ -491,6 +491,15 @@ def cmd_portfolio(args, cfg):
     ever = list(eligible.columns[eligible.any()])
     print(f"Panel: {panel.close.shape[1]} acciones; alguna vez elegibles: {len(ever)}")
     scores, eligible = scores[ever], eligible[ever]
+    # la señal no existe antes de que haya datos (XBRL empieza en 2009-2011): el examen
+    # empieza el primer fin de mes con al menos 4n acciones elegibles con señal
+    covered = eligible.sum(axis=1)
+    first = covered[covered >= 4 * args.n].index.min()
+    start = max(pd.Timestamp(args.start), (first + pd.offsets.MonthBegin(1)) if pd.notna(first) else pd.Timestamp(args.start))
+    print(f"Primer mes con señal suficiente: {first.date() if pd.notna(first) else '-'}; empiezo el {start.date()}")
+    # referencia: el universo a partes iguales (sin costes ni impuestos), con miembros del día anterior
+    uni_ret = panel.ret.where(panel.universe.shift(1, fill_value=False)).mean(axis=1).fillna(0.0)
+    universe_curve = (1 + uni_ret.loc[start:]).cumprod()
     del panel
     m = _market(cfg, sorted(set(ever) | {"SPY"}), args.load_from, args.end)
     strats = {
@@ -504,7 +513,7 @@ def cmd_portfolio(args, cfg):
     rs = RunStore.from_config(cfg)
     for label, strat in strats.items():
         eng = Engine(cfg, m, strat)
-        eq = eng.run(args.start, args.end)
+        eq = eng.run(start, args.end)
         summ = metrics.summary(eq["equity"], eng.state.totals)
         run_id = rs.new_run("backtest", strat, cfg, note=f"fase3:{args.signal}")
         rs.finish_run(run_id, eng, summ)
@@ -516,8 +525,12 @@ def cmd_portfolio(args, cfg):
                      **{k: v for k, v in eng.state.totals.items() if k in ("commission", "tax", "traded_value")}})
         print(f"{label}: {summ['cagr']:.2%} al año, Sharpe {summ['sharpe']:.2f}, caída máx {summ['max_drawdown']:.1%}")
     rs.close()
+    sm = metrics.summary(universe_curve)
+    rows.append({"estrategia": "universo_igual_peso_sin_costes", "cagr": sm["cagr"], "vol": sm["vol"],
+                 "sharpe": sm["sharpe"], "max_drawdown": sm["max_drawdown"]})
+    curves["universo_igual_peso_sin_costes"] = universe_curve
     halves = []
-    mid = pd.Timestamp(args.start) + (pd.Timestamp(args.end) - pd.Timestamp(args.start)) / 2
+    mid = start + (pd.Timestamp(args.end) - start) / 2
     for label, c in curves.items():
         for name, part in (("1ª mitad", c.loc[:mid]), ("2ª mitad", c.loc[mid:])):
             sm = metrics.summary(part / part.iloc[0])
@@ -525,7 +538,7 @@ def cmd_portfolio(args, cfg):
                            "max_drawdown": sm["max_drawdown"]})
     text = "\n".join([
         f"# Fase 3: cartera por {args.signal}", "",
-        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. {args.start} a {args.end}, con costes IBKR, impuestos"
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. {start.date()} a {args.end}, con costes IBKR, impuestos"
         f" españoles e intereses de la caja. Universo {args.universe}; {args.n} acciones a partes iguales,"
         f" revisión mensual, se mantienen mientras sigan entre las {2 * args.n} mejores.",
         "", "**Aviso: Yahoo casi no tiene empresas desaparecidas: resultado probablemente optimista.**", "",

@@ -8,7 +8,8 @@ que el examen de señales).
 Reglas (fijadas antes de ver resultados):
 - Se revisa el último día de mercado de cada mes.
 - Compra las `n` mejores por señal, a partes iguales. Para no rotar de más, una acción
-  que ya está en cartera se queda mientras siga entre las `keep` mejores.
+  que ya está en cartera se queda mientras siga entre las `keep` mejores, y no se
+  rebalancea mientras su peso no se aparte más de la mitad del peso ideal.
 - Si hay `overlay` (Conspiranoico v2 "votes"), el total invertido es su exposición
   (0 % a 100 %) y el resto queda en caja.
 """
@@ -55,8 +56,21 @@ class RankedBasket:
         held = [k for k in portfolio.get("holdings", {}) if k in set(ranked[: self.keep])]
         held = sorted(held, key=ranked.index)[: self.n]
         picks = held + [k for k in ranked if k not in held][: self.n - len(held)]
-        target = {k: x / self.n for k in picks} if x > 0 else {}
+        if x <= 0:
+            target = {}
+        else:
+            # menos rotación: las que siguen y no se han desviado más de la mitad de su peso
+            # ideal se quedan como están; las nuevas reparten lo que sobra
+            ideal = x / self.n
+            w = portfolio.get("weights", {})
+            kept = {k: w[k] for k in held if k in w and abs(w[k] - ideal) <= 0.5 * ideal}
+            new = [k for k in picks if k not in kept]
+            room = x - sum(kept.values())
+            if new and room / len(new) < 0.5 * ideal:  # no cabe: reparto completo
+                target = {k: ideal for k in picks}
+            else:
+                target = {**kept, **{k: room / len(new) for k in new}} if new else kept
         self.last_signal = {"date": d, "exposure": x, "picks": picks}
-        if drift_exceeds(portfolio, target, 0.02) or set(target) != set(portfolio.get("holdings", {})):
+        if set(target) != set(portfolio.get("holdings", {})) or drift_exceeds(portfolio, target, 0.5 / self.n):
             return target
         return None
