@@ -387,6 +387,10 @@ def cmd_signals(args, cfg):
     from trader.universe import all_tickers
 
     names = args.names or list(S.REGISTRY)
+    if args.combo:
+        cname = "combo_" + "+".join(args.combo)
+        S.REGISTRY[cname] = S.make_combo(args.combo)
+        names = list(dict.fromkeys([*args.combo, cname] if args.names == [] else [*names, cname]))
     store = MarketStore.from_config(cfg, read_only=True)
     if args.universe == "broad":
         # solo los que alguna vez tuvieron un año líquido antes del periodo bloqueado (ahorra memoria;
@@ -398,7 +402,7 @@ def cmd_signals(args, cfg):
     else:
         syms = [t for t in all_tickers(since=args.load_from) if t in set(store.symbols())]
     panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"], universe=args.universe)
-    _load_extras(store, panel, names, cfg, args.load_from)
+    _load_extras(store, panel, [*names, *(args.combo or [])], cfg, args.load_from)
     store.close()
     print(f"Panel: {panel.close.shape[1]} acciones, {panel.close.shape[0]} días")
     rs = RunStore.from_config(cfg)
@@ -479,9 +483,10 @@ def cmd_portfolio(args, cfg):
         """SELECT symbol FROM prices WHERE date >= ? AND date < ? AND close >= 5 AND close * volume >= 1e6
            GROUP BY symbol HAVING count(*) >= 250""", [args.load_from, hs]).fetchall()]
     panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"], universe=args.universe)
-    _load_extras(store, panel, [args.signal], cfg, args.load_from)
+    parts = args.signal.split("+")
+    _load_extras(store, panel, parts, cfg, args.load_from)
     store.close()
-    scores = S.REGISTRY[args.signal](panel)
+    scores = (S.make_combo(parts) if len(parts) > 1 else S.REGISTRY[args.signal])(panel)
     eligible = panel.universe & scores.notna()
     ever = list(eligible.columns[eligible.any()])
     print(f"Panel: {panel.close.shape[1]} acciones; alguna vez elegibles: {len(ever)}")
@@ -635,6 +640,7 @@ def main(argv=None):
     sg.add_argument("--cost-bps", type=float, default=10.0)
     sg.add_argument("--min-names", type=int, default=50, help="mínimo de acciones por fecha")
     sg.add_argument("--universe", choices=["sp500", "broad"], default="sp500")
+    sg.add_argument("--combo", nargs="+", help="evalúa también la media de z de estas señales")
 
     fu = sub.add_parser("fundamentals")
     fu.add_argument("action", choices=["update"])

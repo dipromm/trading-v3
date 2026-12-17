@@ -325,3 +325,37 @@ def gross_profitability(p: Panel, hold: int = 260) -> pd.DataFrame:
 
 REGISTRY["asset_growth"] = asset_growth
 REGISTRY["gross_profitability"] = gross_profitability
+
+
+# ============================================================================ quinta tanda: riesgo
+def low_vol(p: Panel, days: int = 252) -> pd.DataFrame:
+    """Anomalía de baja volatilidad (Ang et al. 2006; Frazzini y Pedersen 2014): las
+    acciones menos volátiles rinden igual o más con menos riesgo. Más alto = menos volátil."""
+    return -p.ret.rolling(days, min_periods=days // 2).std()
+
+
+def low_ivol(p: Panel, days: int = 63) -> pd.DataFrame:
+    """Volatilidad idiosincrática baja: desviación de la rentabilidad de cada acción menos
+    la media del universo ese día (aproximación sin regresión). Más alto = menos ivol."""
+    mkt = p.ret.where(p.universe).mean(axis=1)
+    resid = p.ret.sub(mkt, axis=0)
+    return -resid.rolling(days, min_periods=days // 2).std()
+
+
+REGISTRY["low_vol"] = low_vol
+REGISTRY["low_ivol"] = low_ivol
+
+
+def make_combo(parts: list[str]):
+    """Señal compuesta: media de las puntuaciones z de cada parte en cada fecha (pesos
+    iguales, plan v3). Una acción sin dato en alguna parte usa la media de las que tiene."""
+    fns = [REGISTRY[n] for n in parts]
+
+    def combo(p: Panel) -> pd.DataFrame:
+        zs = [_zscore_cs(f(p).where(p.universe)) for f in fns]
+        total = sum(z.fillna(0.0) for z in zs)
+        count = sum(z.notna().astype(float) for z in zs)
+        return (total / count).where(count > 0)
+
+    combo.__name__ = "combo_" + "+".join(parts)
+    return combo
