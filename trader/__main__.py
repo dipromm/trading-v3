@@ -423,6 +423,81 @@ def cmd_signals(args, cfg):
     (out / fname).write_text(text, encoding="utf-8")
 
 
+# ============================================================================ fase 3: carteras
+def cmd_portfolio(args, cfg):
+    """Backtest con costes e impuestos de una cesta por ranking (señal ya aprobada en el
+    examen) contra SPY y contra el motor de riesgo solo."""
+    from trader.data import sec_xbrl
+    from trader.engine.engine import Engine
+    from trader.research import signals as S
+    from trader.research.panel import Panel
+    from trader.runs import RunStore
+    from trader.store import MarketStore
+    from trader.strategies.benchmarks import BuyHold
+    from trader.strategies.conspiranoico import ConspiranoicoV2
+    from trader.strategies.ranked import RankedBasket
+
+    hs = pd.Timestamp(cfg["holdout"]["start"])
+    store = MarketStore.from_config(cfg, read_only=True)
+    syms = [r[0] for r in store.con.execute(
+        """SELECT symbol FROM prices WHERE date >= ? AND date < ? AND close >= 5 AND close * volume >= 1e6
+           GROUP BY symbol HAVING count(*) >= 250""", [args.load_from, hs]).fetchall()]
+    panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"], universe=args.universe)
+    sh = sec_xbrl.shares_outstanding(store)
+    panel.extras["shares"] = sh[sh["known_at"] < hs]
+    acts = store.load_actions(list(panel.close.columns), args.load_from, None)
+    panel.extras["splits"] = acts[(acts["kind"] == "split") & (acts["date"] < hs)]
+    store.close()
+    scores = S.REGISTRY[args.signal](panel)
+    eligible = panel.universe & scores.notna()
+    ever = list(eligible.columns[eligible.any()])
+    print(f"Panel: {panel.close.shape[1]} acciones; alguna vez elegibles: {len(ever)}")
+    scores, eligible = scores[ever], eligible[ever]
+    del panel
+    m = _market(cfg, sorted(set(ever) | {"SPY"}), args.load_from, args.end)
+    strats = {
+        "spy": BuyHold("SPY"),
+        "c2_votes": ConspiranoicoV2(mode="votes"),
+        f"{args.signal}_{args.n}": RankedBasket(scores, eligible, n=args.n, keep=2 * args.n, signal_name=args.signal),
+        f"{args.signal}_{args.n}_c2": RankedBasket(scores, eligible, n=args.n, keep=2 * args.n,
+                                                    overlay=ConspiranoicoV2(mode="votes"), signal_name=args.signal),
+    }
+    rows, curves = [], {}
+    rs = RunStore.from_config(cfg)
+    for label, strat in strats.items():
+        eng = Engine(cfg, m, strat)
+        eq = eng.run(args.start, args.end)
+        summ = metrics.summary(eq["equity"], eng.state.totals)
+        run_id = rs.new_run("backtest", strat, cfg, note=f"fase3:{args.signal}")
+        rs.finish_run(run_id, eng, summ)
+        curves[label] = eq["equity"]
+        fills = pd.DataFrame(eng.fills)
+        n_trades = int((fills["shares"] != 0).sum()) if len(fills) else 0
+        rows.append({"estrategia": label, "cagr": summ["cagr"], "vol": summ["vol"], "sharpe": summ["sharpe"],
+                     "max_drawdown": summ["max_drawdown"], "operaciones": n_trades,
+                     **{k: v for k, v in eng.state.totals.items() if k in ("commission", "tax", "traded_value")}})
+        print(f"{label}: {summ['cagr']:.2%} al año, Sharpe {summ['sharpe']:.2f}, caída máx {summ['max_drawdown']:.1%}")
+    rs.close()
+    halves = []
+    mid = pd.Timestamp(args.start) + (pd.Timestamp(args.end) - pd.Timestamp(args.start)) / 2
+    for label, c in curves.items():
+        for name, part in (("1ª mitad", c.loc[:mid]), ("2ª mitad", c.loc[mid:])):
+            sm = metrics.summary(part / part.iloc[0])
+            halves.append({"estrategia": label, "periodo": name, "cagr": sm["cagr"], "sharpe": sm["sharpe"],
+                           "max_drawdown": sm["max_drawdown"]})
+    text = "\n".join([
+        f"# Fase 3: cartera por {args.signal}", "",
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. {args.start} a {args.end}, con costes IBKR, impuestos"
+        f" españoles e intereses de la caja. Universo {args.universe}; {args.n} acciones a partes iguales,"
+        f" revisión mensual, se mantienen mientras sigan entre las {2 * args.n} mejores.",
+        "", "**Aviso: Yahoo casi no tiene empresas desaparecidas: resultado probablemente optimista.**", "",
+        "## Resultados", "", _md(pd.DataFrame(rows)), "", "## Por mitades", "", _md(pd.DataFrame(halves)), ""])
+    print(text)
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / f"phase3_{args.signal}.md").write_text(text, encoding="utf-8")
+
+
 # ============================================================================ paper
 def cmd_paper_step(args, cfg):
     from trader.engine.engine import Engine, State
@@ -528,6 +603,15 @@ def main(argv=None):
     sg.add_argument("--min-names", type=int, default=50, help="mínimo de acciones por fecha")
     sg.add_argument("--universe", choices=["sp500", "broad"], default="sp500")
 
+    pf = sub.add_parser("portfolio")
+    pf.add_argument("action", choices=["test"])
+    pf.add_argument("--signal", default="net_issuance")
+    pf.add_argument("--universe", choices=["sp500", "broad"], default="broad")
+    pf.add_argument("--n", type=int, default=25)
+    pf.add_argument("--load-from", default="2004-01-01")
+    pf.add_argument("--start", default="2006-01-01")
+    pf.add_argument("--end", default="2022-12-31")
+
     pp = sub.add_parser("paper")
     pp.add_argument("action", choices=["step"])
     pp.add_argument("strategy")
@@ -543,7 +627,7 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
-     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals,
+     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio,
      "insiders": cmd_insiders, "earnings": cmd_earnings,
      "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
