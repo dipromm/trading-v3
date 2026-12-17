@@ -562,11 +562,14 @@ def cmd_paper_step(args, cfg):
     if state_json is None:
         run_id = rs.new_run("paper", strat, cfg, note=f"paper:{name}")
         state = State(cash=float(cfg["engine"]["initial_cash"]))
-        first = pd.Timestamp(args.start or pd.Timestamp.now().normalize())
+        first = pd.Timestamp(args.start) if args.start else None
     else:
         state = State.from_json(state_json)
         first = pd.Timestamp(state.last_date) + pd.Timedelta(days=1)
-    m = _market(cfg, syms, start=first - pd.DateOffset(years=2), mode="paper")
+    anchor = first if first is not None else pd.Timestamp.now().normalize()
+    m = _market(cfg, syms, start=anchor - pd.DateOffset(years=2), mode="paper")
+    if first is None:  # paper nuevo: empieza en la última barra ya cerrada
+        first = m.dates[-1]
     eng = Engine(cfg, m, strat, state=state)
     days = [d for d in m.dates if d >= first]
     for d in days:
