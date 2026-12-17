@@ -128,12 +128,18 @@ class Rotation:
             cur = w_now.get(k, 0.0)
             target[k] = cur if (k in held and want > 0 and abs(cur - want) <= 0.5 * want) else want
         target = {k: v for k, v in target.items() if v > 1e-6}
+        if sum(target.values()) > 1.0:  # los que se dejaron sin tocar han crecido: reparto completo
+            target = {k: ideal * (1.0 if k in NON_EQUITY else x) for k in picks}
+            target = {k: v for k, v in target.items() if v > 1e-6}
         free = max(0.0, 1.0 - sum(target.values()))
         if free > 0.02 and DEFENSIVE in ok.index and ok[DEFENSIVE]:
             cur = w_now.get(DEFENSIVE, 0.0)
             target[DEFENSIVE] = cur if DEFENSIVE in holdings and abs(cur - free) <= 0.5 * free else free
-            if sum(target.values()) > 1.0:
+            if sum(target.values()) > 1.0 + 1e-9:
                 target[DEFENSIVE] = free
+        tot = sum(target.values())
+        if tot > 1.0:
+            target = {k: v / tot for k, v in target.items()}
         self.last_signal = {"date": view.today, "exposure": x, "picks": picks,
                             "defensive": target.get(DEFENSIVE, 0.0)}
         if set(target) != holdings or drift_exceeds(portfolio, target, 0.5 / self.n):

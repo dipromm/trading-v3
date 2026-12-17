@@ -669,6 +669,104 @@ def cmd_rotation_test(args, cfg):
     (out / "rotation.md").write_text(text, encoding="utf-8")
 
 
+# ============================================================================ radar de sucesos
+def cmd_radar_update(args, cfg):
+    from trader.data import gdelt
+
+    con = gdelt.connect(cfg)
+    end = min(pd.Timestamp(args.end), pd.Timestamp(cfg["holdout"]["start"]) - pd.Timedelta(days=1))
+    res = gdelt.ingest(con, args.start, f"{end:%Y-%m-%d}")
+    n = con.execute("SELECT count(*), min(date), max(date) FROM gdelt_country_day").fetchall()[0]
+    con.close()
+    print(json.dumps({**res, "rows": n[0], "first": str(n[1]), "last": str(n[2])}, indent=2))
+
+
+def cmd_radar_test(args, cfg):
+    """Examen del Radar de sucesos (GDELT -> países y materias primas)."""
+    from trader.data import gdelt
+    from trader.engine.engine import Engine
+    from trader.research import radar as R
+    from trader.runs import RunStore
+    from trader.strategies.benchmarks import BuyHold
+    from trader.strategies.rotation import Rotation, all_symbols
+
+    con = gdelt.connect(cfg, read_only=True)
+    raw = gdelt.load(con)
+    con.close()
+    raw = raw[raw["date"] < pd.Timestamp(cfg["holdout"]["start"])]
+    if raw.empty:
+        raise SystemExit("No hay datos de GDELT: ejecuta antes `radar update`")
+    print(f"GDELT: {len(raw)} filas país-día, {raw['date'].min().date()} a {raw['date'].max().date()}")
+    syms = all_symbols()
+    m = _market(cfg, syms, args.load_from, args.end)
+    have = [s for s in syms if s in m.symbols]
+    view = m.view(m.dates[-1] + pd.Timedelta(hours=23))
+    tri = view.total_return_index(have)
+    dates = tri.index
+    scores = R.country_scores(raw, dates)
+    tilt = R.etf_tilt(scores)
+    me = dates[(dates + pd.offsets.BDay(1)).month != dates.month]
+    me = me[(me >= pd.Timestamp(args.start)) & (me <= pd.Timestamp(args.end))]
+    # 1) países
+    cty = [e for e in R.COUNTRY_ETF.values() if e in have and e in tilt]
+    sig = tilt[cty]
+    ic = R.monthly_ic(sig, tri[cty], me)
+    yrs = ic.groupby(ic.index.year).mean()
+    half = ic.index[len(ic) // 2] if len(ic) else None
+    p = R.placebo_p(sig, tri[cty], me, n=args.placebo) if len(ic) else float("nan")
+    ic_t = ic.mean() / ic.std(ddof=1) * np.sqrt(len(ic)) if len(ic) > 2 else float("nan")
+    countries = {"meses": len(ic), "etf_paises": len(cty), "ic_mean": ic.mean(), "ic_t": ic_t,
+                 "anos_ic_positivo": (yrs > 0).mean(), "ic_1a_mitad": ic.loc[:half].mean(),
+                 "ic_2a_mitad": ic.loc[half:].mean(), "placebo_p": p}
+    countries["pasa"] = bool(countries["ic_mean"] > 0.02 and ic_t > 3 and countries["anos_ic_positivo"] >= 2 / 3
+                             and countries["ic_1a_mitad"] > 0 and countries["ic_2a_mitad"] > 0 and p < 0.05)
+    # 2) y 3) materias primas: serie temporal
+    ts_rows = []
+    fwd = tri.reindex(me).pct_change().shift(-1)
+    for label, col, etfs in (("petroleo", "__oil_conflict__", R.OIL_ETFS), ("oro", "__world_conflict__", R.GOLD_ETFS)):
+        x = scores[col].reindex(me) if col in scores else pd.Series(dtype=float)
+        for e in [e for e in etfs if e in have]:
+            d = pd.concat([x, fwd[e]], axis=1, keys=["x", "r"]).dropna()
+            if len(d) < 24:
+                continue
+            corr = d["x"].corr(d["r"])
+            t = corr * np.sqrt((len(d) - 2) / max(1e-12, 1 - corr ** 2))
+            hi, lo = d.loc[d["x"] > 1, "r"], d.loc[d["x"] <= 1, "r"]
+            ts_rows.append({"hipotesis": label, "etf": e, "meses": len(d), "corr": corr, "t": t,
+                            "ret_mes_alerta": hi.mean(), "meses_alerta": len(hi), "ret_mes_normal": lo.mean(),
+                            "pasa": bool(corr > 0 and t > 3)})
+    # 4) rotación con y sin el empujón del radar
+    start = me[0] + pd.offsets.BDay(1)
+    strats = {"spy": BuyHold("SPY"), "rot5": Rotation(n=5, keep=8, symbols=have, label="rot5"),
+              "rot5_radar": Rotation(n=5, keep=8, symbols=have, tilt=tilt, tilt_weight=0.5, label="rot5_radar")}
+    rows = []
+    rs = RunStore.from_config(cfg)
+    for label, strat in strats.items():
+        eng = Engine(cfg, m, strat)
+        eq = eng.run(start, args.end)
+        summ = metrics.summary(eq["equity"], eng.state.totals)
+        rs.finish_run(rs.new_run("backtest", strat, cfg, family="rotation" if label != "spy" else None,
+                                 note="radar"), eng, summ)
+        rows.append({"estrategia": label, "cagr": summ["cagr"], "vol": summ["vol"], "sharpe": summ["sharpe"],
+                     "max_drawdown": summ["max_drawdown"], "tax": eng.state.totals.get("tax")})
+        print(f"{label}: {summ['cagr']:.2%} al año, Sharpe {summ['sharpe']:.2f}")
+    rs.close()
+    text = "\n".join([
+        "# Radar de sucesos (GDELT)", "",
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. Meses {me[0].date()} a {me[-1].date()}."
+        " Antes de 2013-04 GDELT es un archivo reconstruido (fecha de conocimiento aproximada).", "",
+        "## 1. Países: noticias que mejoran -> bolsa que mejora el mes siguiente", "",
+        "Pasa si IC > 0,02, t > 3, IC positivo en >= 2/3 de los años y en las dos mitades, y placebo"
+        " (barajando países) p < 0,05.", "", _md(pd.DataFrame([countries])), "",
+        "IC medio por año:", "", _md(yrs.rename("ic").reset_index().rename(columns={"index": "año"})), "",
+        "## 2-3. Conflicto -> petróleo y oro (mes siguiente)", "", _md(pd.DataFrame(ts_rows)), "",
+        "## 4. Rotación con el empujón del radar (peso 0,5 z)", "", _md(pd.DataFrame(rows)), ""])
+    print(text)
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / "radar.md").write_text(text, encoding="utf-8")
+
+
 # ============================================================================ paper
 def cmd_paper_step(args, cfg):
     from trader.engine.engine import Engine, State
@@ -806,6 +904,19 @@ def main(argv=None):
     rt.add_argument("--end", default="2022-12-31")
     rt.set_defaults(func=cmd_rotation_test)
 
+    ra = sub.add_parser("radar")
+    ra_sub = ra.add_subparsers(dest="action", required=True)
+    ru = ra_sub.add_parser("update")
+    ru.add_argument("--start", default="2006-01-01")
+    ru.add_argument("--end", default="2022-12-31")
+    ru.set_defaults(func=cmd_radar_update)
+    rr = ra_sub.add_parser("test")
+    rr.add_argument("--load-from", default="2005-01-01")
+    rr.add_argument("--start", default="2007-01-31")
+    rr.add_argument("--end", default="2022-12-31")
+    rr.add_argument("--placebo", type=int, default=200)
+    rr.set_defaults(func=cmd_radar_test)
+
     pp = sub.add_parser("paper")
     pp.add_argument("action", choices=["step"])
     pp.add_argument("strategy")
@@ -822,7 +933,7 @@ def main(argv=None):
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
      "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio, "fundamentals": cmd_fundamentals, "text": cmd_text,
-     "insiders": cmd_insiders, "earnings": cmd_earnings, "rotation": lambda a, c: a.func(a, c),
+     "insiders": cmd_insiders, "earnings": cmd_earnings, "rotation": lambda a, c: a.func(a, c), "radar": lambda a, c: a.func(a, c),
      "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
 
