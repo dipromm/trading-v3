@@ -279,3 +279,30 @@ def test_gross_profitability_ties_in_assets_publication_do_not_depend_on_history
     p = Panel(panel.close, panel.volume, panel.dividends, panel.members,
               {"assets": at, "gross_profit": gp.iloc[:0], "gross_profit_annual": gp})
     assert check_signal_no_lookahead(S.gross_profitability, p, n_dates=12) == []
+
+
+def test_ml_gbm_walk_forward_has_no_lookahead(panel):
+    from trader.research.ml import ml_gbm
+
+    sig = ml_gbm(panel)
+    assert sig.loc["2008-03-31":].notna().any().any()  # predice tras 3 años
+    assert sig.loc[:"2007-12-31"].isna().all().all()
+    assert check_signal_no_lookahead(ml_gbm, panel, n_dates=3) == []
+
+
+def test_lazy_prices_text_similarity_and_no_lookahead(panel):
+    from trader.data.sec_text import cosine, words
+
+    a = words("<p>The company sells widgets and gadgets.</p>")
+    assert abs(cosine(a, a) - 1) < 1e-12 and cosine(a, words("risk factors litigation")) == 0
+    rows = []
+    for k, sym in enumerate(panel.close.columns[:30]):
+        for y in range(2005, 2011):
+            f = pd.Timestamp(f"{y}-03-01") + pd.Timedelta(days=k)
+            rows.append({"symbol": sym, "filed": f, "prev_filed": f - pd.Timedelta(days=365),
+                         "cosine": 0.5 + k / 100, "n_words": 1000,
+                         "known_at": f + pd.offsets.BDay(1) + pd.Timedelta(hours=21, minutes=30)})
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members, {"text_sim": pd.DataFrame(rows)})
+    sig = S.lazy_prices(p).iloc[-1]
+    assert sig["S029"] > sig["S000"]
+    assert check_signal_no_lookahead(S.lazy_prices, p, n_dates=5) == []

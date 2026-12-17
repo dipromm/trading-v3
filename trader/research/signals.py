@@ -359,3 +359,43 @@ def make_combo(parts: list[str]):
 
     combo.__name__ = "combo_" + "+".join(parts)
     return combo
+
+
+def _ml_gbm(p: Panel) -> pd.DataFrame:
+    from trader.research.ml import ml_gbm
+
+    return ml_gbm(p)
+
+
+def _ml_gbm_s3(p: Panel) -> pd.DataFrame:
+    from trader.research.ml import ml_gbm_s3
+
+    return ml_gbm_s3(p)
+
+
+def _ml_v2(p: Panel) -> pd.DataFrame:
+    from trader.research.ml import ml_v2
+
+    return ml_v2(p)
+
+
+REGISTRY["ml_gbm"] = _ml_gbm
+REGISTRY["ml_v2"] = _ml_v2
+REGISTRY["ml_gbm_s3"] = _ml_gbm_s3
+
+
+# ============================================================================ sexta tanda: texto
+def lazy_prices(p: Panel, hold: int = 260) -> pd.DataFrame:
+    """Parecido (coseno) del último 10-K con el anterior: más alto = cambió menos = mejor
+    (Cohen, Malloy y Nguyen, 2020). Solo comparaciones de 10-K separados 300-430 días."""
+    ts = p.extras.get("text_sim")
+    if ts is None or ts.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    gap = (ts["filed"] - ts["prev_filed"]).dt.days
+    ev = ts[(gap >= 300) & (gap <= 430) & ts["cosine"].notna()].assign(one=1.0)
+    placed = _event_matrix(p, ev, "one")
+    daily = (_event_matrix(p, ev, "cosine") / placed).where(placed > 0)
+    return daily.ffill(limit=hold).where(p.close.notna())
+
+
+REGISTRY["lazy_prices"] = lazy_prices

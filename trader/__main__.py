@@ -327,6 +327,10 @@ def _load_extras(store, panel, names, cfg, load_from):
         return df[df["known_at"] < hs]
 
     want = set(names)
+    if want & {"ml_gbm", "ml_gbm_s3", "ml_v2"}:
+        from trader.research.ml import V2_SIGNALS
+
+        want |= set(V2_SIGNALS)
     if want & {"insider_buys", "insider_net"}:
         if "insider_trades" in tables:
             from trader.data import sec_insiders
@@ -350,6 +354,13 @@ def _load_extras(store, panel, names, cfg, load_from):
             panel.extras["splits"] = acts[(acts["kind"] == "split") & (acts["date"] < hs)]
         else:
             print("Aviso: no hay acciones en circulación; ejecuta antes `python -m trader earnings update`")
+    if "lazy_prices" in want:
+        from trader.data import sec_text
+
+        if "text_sim" in tables:
+            panel.extras["text_sim"] = cut(sec_text.load(store))
+        else:
+            print("Aviso: no hay parecidos de 10-K; ejecuta antes `python -m trader text update`")
     if want & {"asset_growth", "gross_profitability"}:
         if "xbrl_facts" in tables:
             panel.extras["assets"] = cut(sec_xbrl.concept_facts(store, "Assets"))
@@ -376,6 +387,24 @@ def cmd_fundamentals(args, cfg):
         print(f"{concept}: empresas nuevas {len(res)}; errores {sum(v == -1 for v in res.values())}; "
               f"total {n[0]} datos de {n[1]} empresas")
     store.close()
+
+
+def cmd_text(args, cfg):
+    from trader.data import sec_text
+    from trader.store import MarketStore
+    from trader.universe import all_tickers, broad_tickers
+
+    store = MarketStore.from_config(cfg)
+    have = set(store.symbols())
+    syms = [t for t in (broad_tickers(store) if args.broad else all_tickers(since="2008-01-01")) if t in have]
+    if args.limit:
+        syms = syms[: args.limit]
+    ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
+    res = sec_text.ingest(store, syms, user_agent=ua)
+    n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM text_sim").fetchall()[0]
+    store.close()
+    print(f"10-K: empresas nuevas {len(res)}; sin CIK {sum(v == -2 for v in res.values())}; "
+          f"errores {sum(v == -1 for v in res.values())}; total {n[0]} comparaciones de {n[1]} empresas")
 
 
 def cmd_signals(args, cfg):
@@ -549,6 +578,195 @@ def cmd_portfolio(args, cfg):
     (out / f"phase3_{args.signal}.md").write_text(text, encoding="utf-8")
 
 
+# ============================================================================ rotación
+def cmd_rotation_update(args, cfg):
+    from trader.data.yahoo import ingest
+    from trader.store import MarketStore
+    from trader.strategies.rotation import all_symbols
+
+    store = MarketStore.from_config(cfg)
+    res = ingest(store, all_symbols(), start="1993-01-01")
+    store.close()
+    print(json.dumps(res, indent=2))
+
+
+def cmd_rotation_test(args, cfg):
+    """Examen de la rotación con ETFs frente a SPY y al motor de riesgo solo (c2_votes).
+
+    Pasa si, con costes e impuestos, en todo el periodo: Sharpe >= SPY y >= c2_votes,
+    rentabilidad >= SPY - 1,5 puntos, caída máxima <= 60 % de la de SPY; Sharpe >= SPY en
+    las dos mitades; y Sharpe deflactado >= 0,9 contando todas las pruebas de la familia."""
+    from trader.engine.engine import Engine
+    from trader.runs import RunStore
+    from trader.strategies.benchmarks import BuyHold
+    from trader.strategies.conspiranoico import ConspiranoicoV2
+    from trader.strategies.rotation import EqualWeightAvailable, Rotation, all_symbols
+    from trader.validation.stats import deflated_sharpe
+
+    syms = all_symbols()
+    m = _market(cfg, syms, args.load_from, args.end)
+    have = [s for s in syms if s in m.symbols]
+    print(f"ETF con datos: {len(have)}/{len(syms)}; faltan: {sorted(set(syms) - set(have))}")
+    strats = {
+        "spy": BuyHold("SPY"),
+        "c2_votes": ConspiranoicoV2(mode="votes"),
+        "todos_igual_peso": EqualWeightAvailable(have),
+        "rot5": Rotation(n=5, keep=8, symbols=have, label="rot5"),
+        "rot5_va": Rotation(n=5, keep=8, vol_adjust=True, symbols=have, label="rot5_va"),
+        "rot5_c2": Rotation(n=5, keep=8, overlay=ConspiranoicoV2(mode="votes"), symbols=have, label="rot5_c2"),
+    }
+    rows, curves = [], {}
+    rs = RunStore.from_config(cfg)
+    for label, strat in strats.items():
+        eng = Engine(cfg, m, strat)
+        eq = eng.run(args.start, args.end)
+        summ = metrics.summary(eq["equity"], eng.state.totals)
+        fam = "rotation" if label.startswith("rot") else None
+        rs.finish_run(rs.new_run("backtest", strat, cfg, family=fam, note="rotacion"), eng, summ)
+        curves[label] = eq["equity"]
+        fills = pd.DataFrame(eng.fills)
+        rows.append({"estrategia": label, "cagr": summ["cagr"], "vol": summ["vol"], "sharpe": summ["sharpe"],
+                     "max_drawdown": summ["max_drawdown"],
+                     "operaciones": int((fills["shares"] != 0).sum()) if len(fills) else 0,
+                     **{k: v for k, v in eng.state.totals.items() if k in ("commission", "tax", "traded_value")}})
+        print(f"{label}: {summ['cagr']:.2%} al año, Sharpe {summ['sharpe']:.2f}, caída máx {summ['max_drawdown']:.1%}")
+    n_trials = max(rs.n_trials("rotation"), 1)
+    rs.close()
+    full = pd.DataFrame(rows).set_index("estrategia")
+    start = curves["spy"].index[0]
+    mid = start + (curves["spy"].index[-1] - start) / 2
+    halves, half_sh = [], {}
+    for label, c in curves.items():
+        for name, part in (("1ª mitad", c.loc[:mid]), ("2ª mitad", c.loc[mid:])):
+            sm = metrics.summary(part / part.iloc[0])
+            half_sh[(label, name)] = sm["sharpe"]
+            halves.append({"estrategia": label, "periodo": name, "cagr": sm["cagr"], "sharpe": sm["sharpe"],
+                           "max_drawdown": sm["max_drawdown"]})
+    spy, c2 = full.loc["spy"], full.loc["c2_votes"]
+    exam = []
+    for label in [k for k in strats if k.startswith("rot")]:
+        r = full.loc[label]
+        crit = {
+            "sharpe_ok": r["sharpe"] >= spy["sharpe"] and r["sharpe"] >= c2["sharpe"],
+            "rentab_ok": r["cagr"] >= spy["cagr"] - 0.015,
+            "caida_ok": r["max_drawdown"] >= 0.6 * spy["max_drawdown"],
+            "mitades_ok": all(half_sh[(label, h)] >= half_sh[("spy", h)] for h in ("1ª mitad", "2ª mitad")),
+        }
+        dsr = deflated_sharpe(curves[label].pct_change().dropna(), n_trials=n_trials)["dsr"]
+        crit["dsr_ok"] = dsr >= 0.9
+        exam.append({"estrategia": label, **crit, "dsr": dsr, "pasa": all(crit.values())})
+    text = "\n".join([
+        "# Rotación entre mercados con ETFs", "",
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. {args.start} a {args.end}, con costes IBKR, impuestos"
+        f" españoles e intereses de la caja. ETF con datos: {len(have)}. Pruebas de la familia rotación: {n_trials}.",
+        "", "## Resultados", "", _md(pd.DataFrame(rows)), "", "## Por mitades", "", _md(pd.DataFrame(halves)), "",
+        "## Examen", "",
+        "Pasa si: Sharpe >= SPY y >= c2_votes, rentabilidad >= SPY - 1,5 puntos, caída máxima <= 60 % de la"
+        " de SPY, Sharpe >= SPY en las dos mitades y Sharpe deflactado >= 0,9.", "", _md(pd.DataFrame(exam)), ""])
+    print(text)
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / "rotation.md").write_text(text, encoding="utf-8")
+
+
+# ============================================================================ radar de sucesos
+def cmd_radar_update(args, cfg):
+    from trader.data import gdelt
+
+    con = gdelt.connect(cfg)
+    end = min(pd.Timestamp(args.end), pd.Timestamp(cfg["holdout"]["start"]) - pd.Timedelta(days=1))
+    res = gdelt.ingest(con, args.start, f"{end:%Y-%m-%d}")
+    n = con.execute("SELECT count(*), min(date), max(date) FROM gdelt_country_day").fetchall()[0]
+    con.close()
+    print(json.dumps({**res, "rows": n[0], "first": str(n[1]), "last": str(n[2])}, indent=2))
+
+
+def cmd_radar_test(args, cfg):
+    """Examen del Radar de sucesos (GDELT -> países y materias primas)."""
+    from trader.data import gdelt
+    from trader.engine.engine import Engine
+    from trader.research import radar as R
+    from trader.runs import RunStore
+    from trader.strategies.benchmarks import BuyHold
+    from trader.strategies.rotation import Rotation, all_symbols
+
+    con = gdelt.connect(cfg, read_only=True)
+    raw = gdelt.load(con)
+    con.close()
+    raw = raw[raw["date"] < pd.Timestamp(cfg["holdout"]["start"])]
+    if raw.empty:
+        raise SystemExit("No hay datos de GDELT: ejecuta antes `radar update`")
+    print(f"GDELT: {len(raw)} filas país-día, {raw['date'].min().date()} a {raw['date'].max().date()}")
+    syms = all_symbols()
+    m = _market(cfg, syms, args.load_from, args.end)
+    have = [s for s in syms if s in m.symbols]
+    view = m.view(m.dates[-1] + pd.Timedelta(hours=23))
+    tri = view.total_return_index(have)
+    dates = tri.index
+    scores = R.country_scores(raw, dates)
+    tilt = R.etf_tilt(scores)
+    me = dates[(dates + pd.offsets.BDay(1)).month != dates.month]
+    me = me[(me >= pd.Timestamp(args.start)) & (me <= pd.Timestamp(args.end))]
+    # 1) países
+    cty = [e for e in R.COUNTRY_ETF.values() if e in have and e in tilt]
+    sig = tilt[cty]
+    ic = R.monthly_ic(sig, tri[cty], me)
+    yrs = ic.groupby(ic.index.year).mean()
+    half = ic.index[len(ic) // 2] if len(ic) else None
+    p = R.placebo_p(sig, tri[cty], me, n=args.placebo) if len(ic) else float("nan")
+    ic_t = ic.mean() / ic.std(ddof=1) * np.sqrt(len(ic)) if len(ic) > 2 else float("nan")
+    countries = {"meses": len(ic), "etf_paises": len(cty), "ic_mean": ic.mean(), "ic_t": ic_t,
+                 "anos_ic_positivo": (yrs > 0).mean(), "ic_1a_mitad": ic.loc[:half].mean(),
+                 "ic_2a_mitad": ic.loc[half:].mean(), "placebo_p": p}
+    countries["pasa"] = bool(countries["ic_mean"] > 0.02 and ic_t > 3 and countries["anos_ic_positivo"] >= 2 / 3
+                             and countries["ic_1a_mitad"] > 0 and countries["ic_2a_mitad"] > 0 and p < 0.05)
+    # 2) y 3) materias primas: serie temporal
+    ts_rows = []
+    fwd = tri.reindex(me).pct_change().shift(-1)
+    for label, col, etfs in (("petroleo", "__oil_conflict__", R.OIL_ETFS), ("oro", "__world_conflict__", R.GOLD_ETFS)):
+        x = scores[col].reindex(me) if col in scores else pd.Series(dtype=float)
+        for e in [e for e in etfs if e in have]:
+            d = pd.concat([x, fwd[e]], axis=1, keys=["x", "r"]).dropna()
+            if len(d) < 24:
+                continue
+            corr = d["x"].corr(d["r"])
+            t = corr * np.sqrt((len(d) - 2) / max(1e-12, 1 - corr ** 2))
+            hi, lo = d.loc[d["x"] > 1, "r"], d.loc[d["x"] <= 1, "r"]
+            ts_rows.append({"hipotesis": label, "etf": e, "meses": len(d), "corr": corr, "t": t,
+                            "ret_mes_alerta": hi.mean(), "meses_alerta": len(hi), "ret_mes_normal": lo.mean(),
+                            "pasa": bool(corr > 0 and t > 3)})
+    # 4) rotación con y sin el empujón del radar
+    start = me[0] + pd.offsets.BDay(1)
+    strats = {"spy": BuyHold("SPY"), "rot5": Rotation(n=5, keep=8, symbols=have, label="rot5"),
+              "rot5_radar": Rotation(n=5, keep=8, symbols=have, tilt=tilt, tilt_weight=0.5, label="rot5_radar")}
+    rows = []
+    rs = RunStore.from_config(cfg)
+    for label, strat in strats.items():
+        eng = Engine(cfg, m, strat)
+        eq = eng.run(start, args.end)
+        summ = metrics.summary(eq["equity"], eng.state.totals)
+        rs.finish_run(rs.new_run("backtest", strat, cfg, family="rotation" if label != "spy" else None,
+                                 note="radar"), eng, summ)
+        rows.append({"estrategia": label, "cagr": summ["cagr"], "vol": summ["vol"], "sharpe": summ["sharpe"],
+                     "max_drawdown": summ["max_drawdown"], "tax": eng.state.totals.get("tax")})
+        print(f"{label}: {summ['cagr']:.2%} al año, Sharpe {summ['sharpe']:.2f}")
+    rs.close()
+    text = "\n".join([
+        "# Radar de sucesos (GDELT)", "",
+        f"Fecha: {pd.Timestamp.now():%Y-%m-%d %H:%M}. Meses {me[0].date()} a {me[-1].date()}."
+        " Antes de 2013-04 GDELT es un archivo reconstruido (fecha de conocimiento aproximada).", "",
+        "## 1. Países: noticias que mejoran -> bolsa que mejora el mes siguiente", "",
+        "Pasa si IC > 0,02, t > 3, IC positivo en >= 2/3 de los años y en las dos mitades, y placebo"
+        " (barajando países) p < 0,05.", "", _md(pd.DataFrame([countries])), "",
+        "IC medio por año:", "", _md(yrs.rename("ic").reset_index().rename(columns={"index": "año"})), "",
+        "## 2-3. Conflicto -> petróleo y oro (mes siguiente)", "", _md(pd.DataFrame(ts_rows)), "",
+        "## 4. Rotación con el empujón del radar (peso 0,5 z)", "", _md(pd.DataFrame(rows)), ""])
+    print(text)
+    out = ROOT / "reports"
+    out.mkdir(exist_ok=True)
+    (out / "radar.md").write_text(text, encoding="utf-8")
+
+
 # ============================================================================ paper
 def cmd_paper_step(args, cfg):
     from trader.engine.engine import Engine, State
@@ -663,6 +881,11 @@ def main(argv=None):
     fu.add_argument("--broad", action="store_true")
     fu.add_argument("--concepts", nargs="+", default=["Assets", "GrossProfit"])
 
+    tx = sub.add_parser("text")
+    tx.add_argument("action", choices=["update"])
+    tx.add_argument("--broad", action="store_true")
+    tx.add_argument("--limit", type=int, help="solo las primeras N empresas (prueba)")
+
     pf = sub.add_parser("portfolio")
     pf.add_argument("action", choices=["test"])
     pf.add_argument("--signal", default="net_issuance")
@@ -671,6 +894,28 @@ def main(argv=None):
     pf.add_argument("--load-from", default="2004-01-01")
     pf.add_argument("--start", default="2006-01-01")
     pf.add_argument("--end", default="2022-12-31")
+
+    ro = sub.add_parser("rotation")
+    ro_sub = ro.add_subparsers(dest="action", required=True)
+    ro_sub.add_parser("update").set_defaults(func=cmd_rotation_update)
+    rt = ro_sub.add_parser("test")
+    rt.add_argument("--load-from", default="1998-01-01")
+    rt.add_argument("--start", default="2004-01-01")
+    rt.add_argument("--end", default="2022-12-31")
+    rt.set_defaults(func=cmd_rotation_test)
+
+    ra = sub.add_parser("radar")
+    ra_sub = ra.add_subparsers(dest="action", required=True)
+    ru = ra_sub.add_parser("update")
+    ru.add_argument("--start", default="2006-01-01")
+    ru.add_argument("--end", default="2022-12-31")
+    ru.set_defaults(func=cmd_radar_update)
+    rr = ra_sub.add_parser("test")
+    rr.add_argument("--load-from", default="2005-01-01")
+    rr.add_argument("--start", default="2007-01-31")
+    rr.add_argument("--end", default="2022-12-31")
+    rr.add_argument("--placebo", type=int, default=200)
+    rr.set_defaults(func=cmd_radar_test)
 
     pp = sub.add_parser("paper")
     pp.add_argument("action", choices=["step"])
@@ -687,8 +932,8 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
-     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio, "fundamentals": cmd_fundamentals,
-     "insiders": cmd_insiders, "earnings": cmd_earnings,
+     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio, "fundamentals": cmd_fundamentals, "text": cmd_text,
+     "insiders": cmd_insiders, "earnings": cmd_earnings, "rotation": lambda a, c: a.func(a, c), "radar": lambda a, c: a.func(a, c),
      "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 
 

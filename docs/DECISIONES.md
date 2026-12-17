@@ -35,3 +35,20 @@ se copia.
 | Pérdidas patrimoniales no compensan el 25 % de rendimientos (dividendos) | Fase 5 |
 | Splits: los precios de Yahoo vienen ajustados en todo el histórico; en paper, un split real exigirá ajustar las acciones de los lotes | Fase 4 |
 | Calendario de días de mercado del NYSE: el motor usa los días con datos | Fase 4 |
+
+## 2026-12-17: ML, rotación con ETFs, radar GDELT y Lazy Prices (todo con datos gratis, 2000-2022)
+
+Resultados en el PC de Mario, con costes IBKR, impuestos españoles y sin tocar 2023+:
+
+- ML (árboles potenciados, walk-forward purgado): ml_gbm, ml_gbm_s3, ml_v2. En el universo amplio
+  ordenan bien (ml_v2 IC 0,042, t 4,7, pasa el examen de señal), en el S&P 500 no (IC 0,017).
+  Pero la cartera de 50 acciones no bate al SPY: ml_v2_50 5,0 %/año, ml_gbm_s3_50 6,2 %, SPY 8,0 %
+  (2007-2022). La rotación mensual y los impuestos se comen la ventaja. Línea aparcada.
+- Rotación con ~65 ETF (rot5, rot5_va, rot5_c2), 2004-2022: la mejor (rot5_c2) 7,9 % frente a 8,4 %
+  del SPY, mismo Sharpe, caída -40 % frente a -55 %. Muy buena 2004-2013, 1-3 %/año 2013-2022. No pasa.
+- Radar de sucesos v0 (GDELT 2006-2022, 655 M eventos): las noticias de un país no anticipan su bolsa
+  (IC -0,012, placebo p 0,82); el conflicto no anticipa petróleo ni oro; inclinar la rotación la empeora.
+- Lazy Prices (10-K del S&P 500 desde 2009): IC 0,005, t 0,9. No pasa.
+
+Pruebas registradas: 3 variantes ML, 4 de rotación (rot5, rot5_va, rot5_c2, rot5_radar), 4 hipótesis
+del radar, lazy_prices; más las de la fase 2. Decisión vigente: paper de c2_votes sobre SPY.
