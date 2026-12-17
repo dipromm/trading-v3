@@ -75,11 +75,19 @@ def walk_forward_predict(X: pd.DataFrame, y: pd.Series) -> pd.Series:
     return pd.concat(out) if out else pd.Series(dtype=float)
 
 
-def ml_gbm(p: Panel) -> pd.DataFrame:
+def ml_gbm(p: Panel, smooth: int = 1) -> pd.DataFrame:
+    """smooth > 1: media de las predicciones de los últimos `smooth` meses (menos rotación)."""
     X, y = build_dataset(p, ML_FEATURES)
     pred = walk_forward_predict(X, y)
     sig = pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
     if len(pred):
         wide = pred.unstack("symbol").reindex(columns=p.close.columns)
+        if smooth > 1:
+            wide = wide.rolling(smooth, min_periods=1).mean().where(wide.notna())
         sig.loc[wide.index] = wide.to_numpy()
     return sig.ffill(limit=25).where(p.close.notna())
+
+
+def ml_gbm_s3(p: Panel) -> pd.DataFrame:
+    """ml_gbm suavizado: media de las predicciones de los 3 últimos fines de mes."""
+    return ml_gbm(p, smooth=3)

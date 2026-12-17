@@ -367,7 +367,14 @@ def _ml_gbm(p: Panel) -> pd.DataFrame:
     return ml_gbm(p)
 
 
+def _ml_gbm_s3(p: Panel) -> pd.DataFrame:
+    from trader.research.ml import ml_gbm_s3
+
+    return ml_gbm_s3(p)
+
+
 REGISTRY["ml_gbm"] = _ml_gbm
+REGISTRY["ml_gbm_s3"] = _ml_gbm_s3
 
 
 # ============================================================================ sexta tanda: texto
