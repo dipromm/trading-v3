@@ -3,6 +3,7 @@
 # (procesa el cierre del día anterior). Las órdenes propuestas quedan en data\runs.duckdb.
 # Uso: powershell -ExecutionPolicy Bypass -File scripts\paper_diario.ps1
 $ErrorActionPreference = "Stop"
+$env:PYTHONIOENCODING = "utf-8"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $log = "data\paper_diario.log"
 function Run($argsList) {

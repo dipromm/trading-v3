@@ -251,3 +251,31 @@ def test_net_issuance_rewards_buybacks_and_ignores_splits(panel):
     sig = S.net_issuance(p).iloc[-1]
     assert sig["S001"] > 0 > sig["S000"]
     assert check_signal_no_lookahead(S.net_issuance, p, n_dates=6) == []
+
+
+def test_balance_sheet_signals_have_no_lookahead_and_sensible_direction(panel):
+    at, _ = _fake_shares(panel, split_sym="NONE")  # S000 crece 2 %/trim., S001 encoge 1 %
+    gp = at.assign(value=at["value"] * np.where(at["symbol"] == "S000", 0.05, 0.10))
+    gp["period_start"] = gp["period_end"] - pd.Timedelta(days=90)
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members,
+              {"assets": at, "gross_profit": gp, "gross_profit_annual": gp.iloc[:0]})
+    ag, gpa = S.asset_growth(p).iloc[-1], S.gross_profitability(p).iloc[-1]
+    assert ag["S001"] > ag["S000"] and gpa["S001"] > gpa["S000"]
+    for name in ("asset_growth", "gross_profitability"):
+        assert check_signal_no_lookahead(S.REGISTRY[name], p, n_dates=5) == []
+
+
+def test_gross_profitability_ties_in_assets_publication_do_not_depend_on_history(panel):
+    """Una empresa publica dos balances a la vez (el del año y el comparativo anterior):
+    debe usar siempre el más reciente, con todo el histórico o recortado."""
+    at, _ = _fake_shares(panel, split_sym="NONE")
+    at = at[at["symbol"] == "S000"].copy()
+    dup = at.copy()
+    dup["period_end"] = dup["period_end"] - pd.Timedelta(days=365)
+    dup["value"] = dup["value"] * 3
+    at = pd.concat([dup, at]).sample(frac=1.0, random_state=1)  # desordenado
+    gp = at[at["value"] < 2e8].drop_duplicates("known_at").assign(value=lambda d: d["value"] * 0.1)
+    gp["period_start"] = gp["period_end"] - pd.Timedelta(days=90)
+    p = Panel(panel.close, panel.volume, panel.dividends, panel.members,
+              {"assets": at, "gross_profit": gp.iloc[:0], "gross_profit_annual": gp})
+    assert check_signal_no_lookahead(S.gross_profitability, p, n_dates=12) == []
