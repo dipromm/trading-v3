@@ -317,6 +317,67 @@ def cmd_earnings(args, cfg):
     store.close()
 
 
+def _load_extras(store, panel, names, cfg, load_from):
+    """Carga en el panel los datos de eventos que piden las señales `names`, cortados
+    antes del periodo bloqueado."""
+    hs = pd.Timestamp(cfg["holdout"]["start"])
+    tables = {r[0] for r in store.con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
+
+    def cut(df):
+        return df[df["known_at"] < hs]
+
+    want = set(names)
+    if want & {"insider_buys", "insider_net"}:
+        if "insider_trades" in tables:
+            from trader.data import sec_insiders
+
+            panel.extras["insiders"] = cut(sec_insiders.load(store))
+        else:
+            print("Aviso: no hay datos de Form 4; ejecuta antes `python -m trader insiders update`")
+    from trader.data import sec_xbrl
+
+    if "pead" in want:
+        if "eps_facts" in tables:
+            from trader.research.signals import compute_sue
+
+            panel.extras["sue"] = cut(compute_sue(sec_xbrl.quarterly_eps(store)))
+        else:
+            print("Aviso: no hay datos de resultados; ejecuta antes `python -m trader earnings update`")
+    if "net_issuance" in want:
+        if "shares_facts" in tables:
+            panel.extras["shares"] = cut(sec_xbrl.shares_outstanding(store))
+            acts = store.load_actions(list(panel.close.columns), load_from, None)
+            panel.extras["splits"] = acts[(acts["kind"] == "split") & (acts["date"] < hs)]
+        else:
+            print("Aviso: no hay acciones en circulación; ejecuta antes `python -m trader earnings update`")
+    if want & {"asset_growth", "gross_profitability"}:
+        if "xbrl_facts" in tables:
+            panel.extras["assets"] = cut(sec_xbrl.concept_facts(store, "Assets"))
+            panel.extras["gross_profit"] = cut(sec_xbrl.concept_facts(store, "GrossProfit", instant=False))
+            panel.extras["gross_profit_annual"] = cut(sec_xbrl.concept_facts(store, "GrossProfit", instant=False,
+                                                                             annual=True))
+        else:
+            print("Aviso: no hay datos de balance; ejecuta antes `python -m trader fundamentals update`")
+
+
+def cmd_fundamentals(args, cfg):
+    from trader.data import sec_xbrl
+    from trader.store import MarketStore
+    from trader.universe import all_tickers, broad_tickers
+
+    store = MarketStore.from_config(cfg)
+    have = set(store.symbols())
+    syms = [t for t in (broad_tickers(store) if args.broad else all_tickers(since="2008-01-01")) if t in have]
+    ua = os.environ.get("SEC_USER_AGENT") or cfg["news"]["sec_user_agent"]
+    for concept in args.concepts:
+        res = sec_xbrl.ingest_concept(store, syms, concept, user_agent=ua)
+        n = store.con.execute("SELECT count(*), count(DISTINCT symbol) FROM xbrl_facts WHERE concept = ?",
+                              [concept]).fetchall()[0]
+        print(f"{concept}: empresas nuevas {len(res)}; errores {sum(v == -1 for v in res.values())}; "
+              f"total {n[0]} datos de {n[1]} empresas")
+    store.close()
+
+
 def cmd_signals(args, cfg):
     from trader.research import signals as S
     from trader.research.evaluate import evaluate, signal_correlation
@@ -337,31 +398,7 @@ def cmd_signals(args, cfg):
     else:
         syms = [t for t in all_tickers(since=args.load_from) if t in set(store.symbols())]
     panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"], universe=args.universe)
-    tables = {r[0] for r in store.con.execute("SELECT table_name FROM information_schema.tables").fetchall()}
-    if "insider_trades" in tables:
-        from trader.data import sec_insiders
-
-        ins = sec_insiders.load(store)
-        panel.extras["insiders"] = ins[ins["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
-    elif any(n.startswith("insider") for n in names):
-        print("Aviso: no hay datos de Form 4; ejecuta antes `python -m trader insiders update`")
-    if "eps_facts" in tables and "pead" in names:
-        from trader.data import sec_xbrl
-        from trader.research.signals import compute_sue
-
-        sue = compute_sue(sec_xbrl.quarterly_eps(store))
-        panel.extras["sue"] = sue[sue["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
-    elif "pead" in names:
-        print("Aviso: no hay datos de resultados; ejecuta antes `python -m trader earnings update`")
-    if "shares_facts" in tables and "net_issuance" in names:
-        from trader.data import sec_xbrl
-
-        sh = sec_xbrl.shares_outstanding(store)
-        panel.extras["shares"] = sh[sh["known_at"] < pd.Timestamp(cfg["holdout"]["start"])]
-        acts = store.load_actions(list(panel.close.columns), args.load_from, None)
-        panel.extras["splits"] = acts[(acts["kind"] == "split") & (acts["date"] < pd.Timestamp(cfg["holdout"]["start"]))]
-    elif "net_issuance" in names:
-        print("Aviso: no hay datos de acciones en circulación; ejecuta antes `python -m trader earnings update`")
+    _load_extras(store, panel, names, cfg, args.load_from)
     store.close()
     print(f"Panel: {panel.close.shape[1]} acciones, {panel.close.shape[0]} días")
     rs = RunStore.from_config(cfg)
@@ -427,7 +464,6 @@ def cmd_signals(args, cfg):
 def cmd_portfolio(args, cfg):
     """Backtest con costes e impuestos de una cesta por ranking (señal ya aprobada en el
     examen) contra SPY y contra el motor de riesgo solo."""
-    from trader.data import sec_xbrl
     from trader.engine.engine import Engine
     from trader.research import signals as S
     from trader.research.panel import Panel
@@ -443,10 +479,7 @@ def cmd_portfolio(args, cfg):
         """SELECT symbol FROM prices WHERE date >= ? AND date < ? AND close >= 5 AND close * volume >= 1e6
            GROUP BY symbol HAVING count(*) >= 250""", [args.load_from, hs]).fetchall()]
     panel = Panel.from_store(store, syms, args.load_from, args.end, cfg["holdout"]["start"], universe=args.universe)
-    sh = sec_xbrl.shares_outstanding(store)
-    panel.extras["shares"] = sh[sh["known_at"] < hs]
-    acts = store.load_actions(list(panel.close.columns), args.load_from, None)
-    panel.extras["splits"] = acts[(acts["kind"] == "split") & (acts["date"] < hs)]
+    _load_extras(store, panel, [args.signal], cfg, args.load_from)
     store.close()
     scores = S.REGISTRY[args.signal](panel)
     eligible = panel.universe & scores.notna()
@@ -603,6 +636,11 @@ def main(argv=None):
     sg.add_argument("--min-names", type=int, default=50, help="mínimo de acciones por fecha")
     sg.add_argument("--universe", choices=["sp500", "broad"], default="sp500")
 
+    fu = sub.add_parser("fundamentals")
+    fu.add_argument("action", choices=["update"])
+    fu.add_argument("--broad", action="store_true")
+    fu.add_argument("--concepts", nargs="+", default=["Assets", "GrossProfit"])
+
     pf = sub.add_parser("portfolio")
     pf.add_argument("action", choices=["test"])
     pf.add_argument("--signal", default="net_issuance")
@@ -627,7 +665,7 @@ def main(argv=None):
                         format="%(asctime)s %(levelname)s %(message)s")
     cfg = _cfg(args)
     {"data": cmd_data_update, "backtest": cmd_backtest, "benchmarks": cmd_benchmarks,
-     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio,
+     "validate": cmd_validate, "phase1": cmd_phase1, "universe": cmd_universe, "signals": cmd_signals, "portfolio": cmd_portfolio, "fundamentals": cmd_fundamentals,
      "insiders": cmd_insiders, "earnings": cmd_earnings,
      "paper": cmd_paper_step, "news": cmd_news}[args.cmd](args, cfg)
 

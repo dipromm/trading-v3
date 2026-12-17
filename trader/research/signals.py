@@ -260,3 +260,68 @@ def net_issuance(p: Panel, hold: int = 252) -> pd.DataFrame:
 
 
 REGISTRY["net_issuance"] = net_issuance
+
+
+# ============================================================================ cuarta tanda: balance
+def _yoy_log_change(facts: pd.DataFrame) -> pd.DataFrame:
+    """log(valor / valor de hace ~1 año), cada fila solo con datos ya públicos al presentarse."""
+    return compute_issuance(facts, None).rename(columns={"iss": "chg"})
+
+
+def asset_growth(p: Panel, hold: int = 252) -> pd.DataFrame:
+    """Crecimiento de activos (Cooper, Gulen y Schill, 2008): las empresas que menos crecen
+    su balance rinden más. Más alto = menos crecimiento."""
+    chg = _yoy_log_change(p.extras.get("assets"))
+    if chg.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    ev = chg.assign(neg=-chg["chg"].clip(-2, 2), one=1.0)
+    daily = (_event_matrix(p, ev, "neg") / _event_matrix(p, ev, "one")).where(_event_matrix(p, ev, "one") > 0)
+    return daily.ffill(limit=hold).where(p.close.notna())
+
+
+def gross_profitability(p: Panel, hold: int = 260) -> pd.DataFrame:
+    """Rentabilidad bruta (Novy-Marx, 2013): beneficio bruto de 12 meses / activos más
+    recientes publicados. Los 12 meses salen del dato anual (10-K) o, entre medias, de 4
+    trimestres publicados. Más alto = mejor."""
+    gp, at = p.extras.get("gross_profit"), p.extras.get("assets")
+    gpa = p.extras.get("gross_profit_annual")
+    if gp is None:
+        gp = pd.DataFrame(columns=["symbol", "period_end", "value", "known_at"])
+    if (gp.empty and (gpa is None or gpa.empty)) or at is None or at.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    rows = []
+    for sym, g in gp.sort_values("period_end").groupby("symbol"):
+        a = at[at["symbol"] == sym].sort_values("known_at")
+        if a.empty:
+            continue
+        ends, vals, kn = g["period_end"].to_numpy(), g["value"].to_numpy(), g["known_at"].to_numpy()
+        ak, av = a["known_at"].to_numpy(), a["value"].to_numpy()
+        for i in range(len(g)):
+            # 4 trimestres distintos dentro del último año y ya publicados
+            ok = (ends <= ends[i]) & (ends > ends[i] - np.timedelta64(330, "D")) & (kn <= kn[i])
+            if ok.sum() != 4:
+                continue
+            j = np.searchsorted(ak, kn[i], side="right") - 1
+            if j < 0 or av[j] <= 0:
+                continue
+            rows.append((sym, kn[i], float(vals[ok].sum() / av[j])))
+    if gpa is not None and len(gpa):
+        for sym, g in gpa.groupby("symbol"):
+            a = at[at["symbol"] == sym].sort_values("known_at")
+            ak, av = a["known_at"].to_numpy(), a["value"].to_numpy()
+            for k, v in zip(g["known_at"].to_numpy(), g["value"].to_numpy()):
+                j = np.searchsorted(ak, k, side="right") - 1
+                if j >= 0 and av[j] > 0:
+                    rows.append((sym, k, float(v / av[j])))
+    ev = pd.DataFrame(rows, columns=["symbol", "known_at", "gpa"])
+    if ev.empty:
+        return pd.DataFrame(np.nan, index=p.dates, columns=p.close.columns)
+    ev["known_at"] = pd.to_datetime(ev["known_at"])
+    ev = ev.assign(v=ev["gpa"].clip(-2, 5), one=1.0)
+    placed = _event_matrix(p, ev, "one")
+    daily = (_event_matrix(p, ev, "v") / placed).where(placed > 0)
+    return daily.ffill(limit=hold).where(p.close.notna())
+
+
+REGISTRY["asset_growth"] = asset_growth
+REGISTRY["gross_profitability"] = gross_profitability

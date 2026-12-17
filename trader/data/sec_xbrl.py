@@ -38,6 +38,14 @@ CREATE TABLE IF NOT EXISTS shares_facts (
 );
 CREATE TABLE IF NOT EXISTS shares_done (symbol VARCHAR, cik BIGINT, n INTEGER, done_at TIMESTAMP);
 """
+XBRL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS xbrl_facts (
+    symbol VARCHAR, cik BIGINT, concept VARCHAR, period_start DATE, period_end DATE, value DOUBLE, form VARCHAR,
+    filed DATE, accn VARCHAR, known_at TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS xbrl_done (symbol VARCHAR, concept VARCHAR, n INTEGER, done_at TIMESTAMP);
+"""
+GENERIC_URL = "https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}/{ns}/{concept}.json"
 SHARES_URL = "https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}/dei/EntityCommonStockSharesOutstanding.json"
 
 
@@ -200,6 +208,68 @@ def quarterly_eps(store: MarketStore) -> pd.DataFrame:
         ORDER BY symbol, period_end
         """
     ).df()
+    for c in ("period_end", "filed", "known_at"):
+        df[c] = pd.to_datetime(df[c])
+    return df
+
+
+def ingest_concept(store: MarketStore, symbols: list[str], concept: str, ns: str = "us-gaap", unit: str = "USD",
+                   user_agent: str | None = None) -> dict[str, int]:
+    """Cualquier dato XBRL (p. ej. Assets) con su fecha de presentación. Se guardan todas las
+    versiones; al leer se usa la primera presentada de cada periodo."""
+    store.con.execute(XBRL_SCHEMA)
+    ua = user_agent or os.environ.get("SEC_USER_AGENT") or "trader-v3 research contact@example.com"
+    cmap = cik_map(store, ua)
+    done = {r[0] for r in store.con.execute("SELECT symbol FROM xbrl_done WHERE concept = ?", [concept]).fetchall()}
+    out = {}
+    for sym in symbols:
+        if sym in done:
+            continue
+        cik = cmap.get(sym)
+        if cik is None:
+            out[sym] = -2
+            continue
+        try:
+            r = requests.get(GENERIC_URL.format(cik=cik, ns=ns, concept=concept), headers={"User-Agent": ua}, timeout=60)
+            facts = [] if r.status_code == 404 else (r.raise_for_status() or r.json().get("units", {}).get(unit, []))
+        except Exception as e:
+            log.warning("XBRL %s %s: %s", concept, sym, e)
+            out[sym] = -1
+            continue
+        df = pd.DataFrame(facts)
+        if len(df):
+            if "start" not in df:
+                df["start"] = None
+            df = df.rename(columns={"start": "period_start", "end": "period_end", "val": "value"})
+            for c in ("period_start", "period_end", "filed"):
+                df[c] = pd.to_datetime(df[c], errors="coerce")
+            df = df.dropna(subset=["period_end", "filed"])
+            nxt = df["filed"] + pd.offsets.BDay(1)
+            df["known_at"] = [pd.Timestamp.combine(d.date(), BAR_KNOWN_UTC) for d in nxt]
+            df["symbol"], df["cik"], df["concept"] = sym, cik, concept
+            store.con.register("xf", df[["symbol", "cik", "concept", "period_start", "period_end", "value", "form",
+                                          "filed", "accn", "known_at"]])
+            store.con.execute("INSERT INTO xbrl_facts SELECT * FROM xf")
+            store.con.unregister("xf")
+        store.con.execute("INSERT INTO xbrl_done VALUES (?, ?, ?, ?)", [sym, concept, len(df), pd.Timestamp.now()])
+        out[sym] = len(df)
+        time.sleep(0.12)
+    return out
+
+
+def concept_facts(store: MarketStore, concept: str, instant: bool = True, annual: bool = False) -> pd.DataFrame:
+    """Primera versión presentada de cada (empresa, periodo). instant=True para saldos
+    (activos); False para flujos trimestrales (60-120 días)."""
+    if not _has_table(store, "xbrl_facts"):
+        return pd.DataFrame(columns=["symbol", "period_end", "value", "filed", "known_at"])
+    cond = "period_start IS NULL" if instant else (
+        "date_diff('day', period_start, period_end) BETWEEN 350 AND 380" if annual
+        else "date_diff('day', period_start, period_end) BETWEEN 60 AND 120")
+    df = store.con.execute(
+        f"""SELECT symbol, period_end, value, filed, known_at FROM xbrl_facts
+            WHERE concept = ? AND {cond}
+            QUALIFY row_number() OVER (PARTITION BY symbol, period_end ORDER BY filed, accn) = 1
+            ORDER BY symbol, period_end""", [concept]).df()
     for c in ("period_end", "filed", "known_at"):
         df[c] = pd.to_datetime(df[c])
     return df
