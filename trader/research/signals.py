@@ -373,7 +373,14 @@ def _ml_gbm_s3(p: Panel) -> pd.DataFrame:
     return ml_gbm_s3(p)
 
 
+def _ml_v2(p: Panel) -> pd.DataFrame:
+    from trader.research.ml import ml_v2
+
+    return ml_v2(p)
+
+
 REGISTRY["ml_gbm"] = _ml_gbm
+REGISTRY["ml_v2"] = _ml_v2
 REGISTRY["ml_gbm_s3"] = _ml_gbm_s3
 
 
